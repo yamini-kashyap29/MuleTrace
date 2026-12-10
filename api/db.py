@@ -1,5 +1,5 @@
 """
-SQLite banking infrastructure for MuleTrace (Feature A2 + A4 atomicity).
+SQLite banking infrastructure for MuleTrace (Feature A2 + A4 + A5).
 
 Provides logical per-bank database separation (bank_HDFC.db, bank_ICIC.db,
 bank_PYTM.db, bank_SBIN.db) alongside a central privacy-reduced hub database
@@ -9,11 +9,15 @@ single-process hackathon prototype rather than production multi-host isolation.
 Atomicity model:
 - All participating databases use ``DELETE`` rollback-journal mode with
   ``PRAGMA synchronous = FULL``.
-- Cross-database operations (bank + hub, or source bank + destination bank +
-  hub) run on ONE file-backed SQLite connection using ``ATTACH DATABASE``,
-  ``BEGIN IMMEDIATE``, and a single ``COMMIT``.
+- Cross-database operations run on ONE file-backed SQLite connection using
+  ``ATTACH DATABASE``, ``BEGIN IMMEDIATE``, and a single ``COMMIT``.
 - This gives single-host rollback-journal atomicity across attached SQLite
   files; it is not distributed multi-host two-phase commit.
+
+Schema migrations:
+- ``SCHEMA_VERSION = 2`` safely upgrades earlier A2+A3 database files using
+  additive ``ALTER TABLE`` / ``CREATE TABLE IF NOT EXISTS`` without deleting
+  existing databases or data.
 
 All financial columns use integer paise (1 INR = 100 paise).
 """
@@ -28,7 +32,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Literal
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -39,9 +43,8 @@ from mulenet.privacy import SUPPORTED_BANKS  # noqa: E402
 DATA_DIR_ENV = "MULETRACE_DATA_DIR"
 DEFAULT_DATA_DIR = ROOT / "data"
 BANK_ORDER: tuple[str, ...] = tuple(sorted(SUPPORTED_BANKS))
+SCHEMA_VERSION = 2
 
-# Process-local lock registry keyed by resolved data_dir to serialize
-# multi-file ATTACH transactions cleanly across threads in DELETE journal mode.
 _DIR_LOCKS_GUARD = threading.Lock()
 _DIR_LOCKS: dict[str, threading.RLock] = {}
 
@@ -196,6 +199,11 @@ def attached_transaction(
 
 
 _BANK_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS accounts (
     account_id TEXT PRIMARY KEY,
     bank_id TEXT NOT NULL CHECK (bank_id IN ('HDFC', 'ICIC', 'PYTM', 'SBIN')),
@@ -267,6 +275,11 @@ CREATE INDEX IF NOT EXISTS idx_bank_nonces_exp ON seen_nonces(expires_ts);
 """
 
 _HUB_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS risk_signals (
     signal_id TEXT PRIMARY KEY,
     account_token TEXT NOT NULL,
@@ -316,25 +329,103 @@ CREATE TABLE IF NOT EXISTS seen_nonces (
     PRIMARY KEY (bank_id, nonce)
 );
 
+CREATE TABLE IF NOT EXISTS audit_logs (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT UNIQUE NOT NULL,
+    timestamp INTEGER NOT NULL CHECK (timestamp >= 0),
+    actor_type TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_type TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS replay_sessions (
+    session_id TEXT PRIMARY KEY,
+    cursor INTEGER NOT NULL DEFAULT 0 CHECK (cursor >= 0),
+    total_events INTEGER NOT NULL CHECK (total_events >= 0),
+    updated_ts INTEGER NOT NULL CHECK (updated_ts >= 0)
+);
+
 CREATE INDEX IF NOT EXISTS idx_hub_signals_tok ON risk_signals(account_token, ts_bucket);
 CREATE INDEX IF NOT EXISTS idx_hub_edges_src_ts ON tokenized_edges(src_token, timestamp);
 CREATE INDEX IF NOT EXISTS idx_hub_edges_dst_ts ON tokenized_edges(dst_token, timestamp);
 CREATE INDEX IF NOT EXISTS idx_hub_nonces_exp ON seen_nonces(expires_ts);
+CREATE INDEX IF NOT EXISTS idx_hub_audit_action ON audit_logs(action, timestamp);
 """
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def ensure_schema_migrations(
+    conn: sqlite3.Connection,
+    kind: Literal["bank", "hub"],
+) -> int:
+    """
+    Non-destructively upgrade earlier A2+A3 SQLite schemas to ``SCHEMA_VERSION``.
+
+    Adds any missing nullable columns via ``ALTER TABLE ... ADD COLUMN`` and
+    missing tables via ``CREATE TABLE IF NOT EXISTS`` without deleting data.
+    """
+    if kind == "bank":
+        conn.executescript(_BANK_SCHEMA_SQL)
+        tx_cols = _table_columns(conn, "transactions")
+        if "hold_reason" not in tx_cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN hold_reason TEXT;")
+        if "hold_expires_ts" not in tx_cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN hold_expires_ts INTEGER;")
+        if "settled_ts" not in tx_cols:
+            conn.execute("ALTER TABLE transactions ADD COLUMN settled_ts INTEGER;")
+    elif kind == "hub":
+        conn.executescript(_HUB_SCHEMA_SQL)
+        edge_cols = _table_columns(conn, "tokenized_edges")
+        if "reservation_bank" not in edge_cols:
+            conn.execute("ALTER TABLE tokenized_edges ADD COLUMN reservation_bank TEXT;")
+        if "hold_expires_ts" not in edge_cols:
+            conn.execute("ALTER TABLE tokenized_edges ADD COLUMN hold_expires_ts INTEGER;")
+        if "settled_ts" not in edge_cols:
+            conn.execute("ALTER TABLE tokenized_edges ADD COLUMN settled_ts INTEGER;")
+    else:
+        raise ValueError(f"Unknown schema kind '{kind}'.")
+
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (str(SCHEMA_VERSION),),
+    )
+    return SCHEMA_VERSION
+
+
+def get_schema_version(conn: sqlite3.Connection) -> int | None:
+    """Return recorded schema_version or None if schema_meta is absent."""
+    has_meta = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'"
+    ).fetchone()
+    if has_meta is None:
+        return None
+    row = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+    ).fetchone()
+    return int(row["value"]) if row else None
+
+
 def init_bank_schema(conn: sqlite3.Connection) -> None:
-    """Create tables and indexes inside a bank SQLite database."""
-    conn.executescript(_BANK_SCHEMA_SQL)
+    """Create and migrate tables/indexes inside a bank SQLite database."""
+    ensure_schema_migrations(conn, "bank")
 
 
 def init_hub_schema(conn: sqlite3.Connection) -> None:
-    """Create tables and indexes inside the privacy-reduced hub database."""
-    conn.executescript(_HUB_SCHEMA_SQL)
+    """Create and migrate tables/indexes inside the privacy-reduced hub database."""
+    ensure_schema_migrations(conn, "hub")
 
 
 def init_all_databases(data_dir: str | Path | None = None) -> DatabasePaths:
-    """Initialize all four bank databases and the central hub database."""
+    """Initialize/safely migrate all four bank databases and the hub database."""
     paths = resolve_db_paths(data_dir)
     paths.banks_dir.mkdir(parents=True, exist_ok=True)
 

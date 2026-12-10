@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from mulenet.audit import append_audit_event  # noqa: E402
 from mulenet.privacy import SUPPORTED_BANKS  # noqa: E402
 
 DEFAULT_HOLD_TTL_SEC = 86_400       # 24 hours
@@ -340,6 +341,7 @@ def _execute_settlement(
     txn_id: str,
     src_bank: str,
     *,
+    authority: InternalLedgerAuthority,
     expected_initial_status: str,
     check_hold_expiry: bool,
     now_ts: int | None,
@@ -513,6 +515,25 @@ def _execute_settlement(
             (server_now, txn_id),
         )
 
+        audit_rec = append_audit_event(
+            conn,
+            actor_type="LEDGER",
+            actor_id=authority.issued_by,
+            action="TRANSACTION_SETTLED",
+            target_type="TRANSACTION",
+            target_id=txn_id,
+            details={
+                "src_bank": src_bank,
+                "dst_bank": dst_bank,
+                "src_token": edge["src_token"],
+                "dst_token": edge["dst_token"],
+                "amount_paise": amount_paise,
+                "from_held": expected_initial_status == "HELD",
+            },
+            timestamp=server_now,
+            schema="hub",
+        )
+
         updated_sender = conn.execute(
             "SELECT balance_paise, reserved_paise FROM main.accounts WHERE account_id = ?",
             (sender["account_id"],),
@@ -533,6 +554,7 @@ def _execute_settlement(
             "sender_reserved_paise": new_res,
             "sender_available_paise": new_bal - new_res,
             "settled_ts": server_now,
+            "audit_event_id": audit_rec["event_id"],
         }
 
 
@@ -548,10 +570,11 @@ def settle_transaction(
     Settle a ``VALIDATED_PENDING_PROCESSING`` transaction atomically across
     sender bank, receiver bank, and hub DB.
     """
-    _require_authority(authority, "SETTLE")
+    verified = _require_authority(authority, "SETTLE")
     return _execute_settlement(
         txn_id,
         src_bank,
+        authority=verified,
         expected_initial_status="VALIDATED_PENDING_PROCESSING",
         check_hold_expiry=False,
         now_ts=now_ts,
@@ -576,7 +599,7 @@ def hold_transaction(
     ``amount_paise`` (reducing available balance), and credits ``0`` to the
     receiver.
     """
-    _require_authority(authority, "HOLD")
+    verified = _require_authority(authority, "HOLD")
     _validate_bank(src_bank)
     server_now = _server_time(now_ts)
 
@@ -677,6 +700,25 @@ def hold_transaction(
             (src_bank, expires_ts, txn_id),
         )
 
+        audit_rec = append_audit_event(
+            conn,
+            actor_type="LEDGER",
+            actor_id=verified.issued_by,
+            action="TRANSACTION_HELD",
+            target_type="TRANSACTION",
+            target_id=txn_id,
+            details={
+                "src_bank": src_bank,
+                "src_token": edge["src_token"],
+                "dst_token": edge["dst_token"],
+                "amount_paise": amount_paise,
+                "reservation_bank": src_bank,
+                "hold_expires_ts": expires_ts,
+            },
+            timestamp=server_now,
+            schema="hub",
+        )
+
         updated_sender = conn.execute(
             "SELECT balance_paise, reserved_paise FROM main.accounts WHERE account_id = ?",
             (sender["account_id"],),
@@ -699,6 +741,7 @@ def hold_transaction(
             "sender_balance_paise": bal,
             "sender_reserved_paise": res,
             "sender_available_paise": bal - res,
+            "audit_event_id": audit_rec["event_id"],
         }
 
 
@@ -715,9 +758,9 @@ def release_hold(
     Cancel a held transaction's reservation and restore sender's available
     balance without crediting the destination.
     """
-    _require_authority(authority, "RELEASE_HOLD")
+    verified = _require_authority(authority, "RELEASE_HOLD")
     _validate_bank(src_bank)
-    _server_time(now_ts)
+    server_now = _server_time(now_ts)
     if not isinstance(reason, str) or not reason.strip():
         raise LedgerError("ERR_INVALID_HOLD_PARAMS", 400, "Release reason must be non-empty.")
 
@@ -799,6 +842,23 @@ def release_hold(
             (txn_id,),
         )
 
+        audit_rec = append_audit_event(
+            conn,
+            actor_type="LEDGER",
+            actor_id=verified.issued_by,
+            action="HOLD_RELEASED",
+            target_type="TRANSACTION",
+            target_id=txn_id,
+            details={
+                "src_bank": src_bank,
+                "src_token": edge["src_token"],
+                "dst_token": edge["dst_token"],
+                "amount_paise": amount_paise,
+            },
+            timestamp=server_now,
+            schema="hub",
+        )
+
         updated_sender = conn.execute(
             "SELECT balance_paise, reserved_paise FROM main.accounts WHERE account_id = ?",
             (sender["account_id"],),
@@ -818,6 +878,7 @@ def release_hold(
             "sender_balance_paise": bal,
             "sender_reserved_paise": res,
             "sender_available_paise": bal - res,
+            "audit_event_id": audit_rec["event_id"],
         }
 
 
@@ -833,12 +894,60 @@ def settle_held_transaction(
     Authorize and settle a ``HELD`` transaction: releases reservation, debits
     sender, credits receiver, and marks ``SETTLED`` atomically.
     """
-    _require_authority(authority, "SETTLE_HELD")
+    verified = _require_authority(authority, "SETTLE_HELD")
     return _execute_settlement(
         txn_id,
         src_bank,
+        authority=verified,
         expected_initial_status="HELD",
         check_hold_expiry=True,
         now_ts=now_ts,
         data_dir=data_dir,
     )
+
+
+def release_expired_holds(
+    src_bank: str,
+    *,
+    authority: InternalLedgerAuthority | None = None,
+    data_dir: str | Path | None = None,
+    now_ts: int | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Release all expired ``HELD`` reservations for ``src_bank`` without
+    permanently locking customer funds.
+    """
+    _require_authority(authority, "RELEASE_HOLD")
+    _validate_bank(src_bank)
+    server_now = _server_time(now_ts)
+
+    conn = get_bank_connection(src_bank, data_dir=data_dir)
+    try:
+        rows = conn.execute(
+            """
+            SELECT txn_id
+            FROM transactions
+            WHERE src_bank = ?
+              AND status = 'HELD'
+              AND hold_expires_ts IS NOT NULL
+              AND hold_expires_ts < ?
+            ORDER BY hold_expires_ts ASC
+            """,
+            (src_bank, server_now),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    released: list[dict[str, Any]] = []
+    for row in rows:
+        released.append(
+            release_hold(
+                row["txn_id"],
+                src_bank,
+                reason="hold_expired_controlled_release",
+                authority=authority,
+                data_dir=data_dir,
+                now_ts=server_now,
+            )
+        )
+    return released

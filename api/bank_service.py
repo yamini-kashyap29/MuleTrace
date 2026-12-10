@@ -24,12 +24,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from api.db import attached_transaction, resolve_db_paths
+from api.db import (
+    begin_immediate_with_retry,
+    attached_transaction,
+    get_hub_connection,
+    resolve_db_paths,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
+from mulenet.audit import append_audit_event  # noqa: E402
 from mulenet.privacy import (  # noqa: E402
     SUPPORTED_BANKS,
     TXN_MSG_TYPE,
@@ -172,8 +178,56 @@ def lookup_idempotency(
             f"Idempotency key '{idempotency_key}' was reused with modified business payload.",
         )
     cached = json.loads(row["response_json"])
+    live_row = conn.execute(
+        "SELECT status FROM main.transactions WHERE txn_id = ?",
+        (cached["txn_id"],),
+    ).fetchone()
+    if live_row is not None:
+        cached["status"] = live_row["status"]
     cached["idempotent_replay"] = True
     return cached
+
+
+def _record_security_rejection(
+    action: str,
+    event: Any,
+    error_code: str,
+    *,
+    data_dir: str | Path | None = None,
+    now_ts: int | None = None,
+) -> None:
+    """Safely record a sanitized security rejection event in hub.audit_logs."""
+    paths = resolve_db_paths(data_dir)
+    if not paths.hub_db.exists():
+        return
+    src_bank = event.get("src_bank") if isinstance(event, dict) else None
+    txn_id = event.get("txn_id") if isinstance(event, dict) else None
+    actor = str(src_bank) if isinstance(src_bank, str) and src_bank in SUPPORTED_BANKS else "UNKNOWN_BANK"
+    target = str(txn_id)[:64] if isinstance(txn_id, str) and txn_id.strip() else "invalid_request"
+    conn = get_hub_connection(data_dir=data_dir)
+    try:
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_logs'"
+        ).fetchone()
+        if has_table is None:
+            return
+        begin_immediate_with_retry(conn)
+        append_audit_event(
+            conn,
+            actor_type="BANK",
+            actor_id=actor,
+            action=action,
+            target_type="TRANSACTION",
+            target_id=target,
+            details={"error_code": error_code},
+            timestamp=now_ts,
+        )
+        conn.execute("COMMIT")
+    except Exception:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    finally:
+        conn.close()
 
 
 def _validate_request_schema(event: dict[str, Any]) -> None:
@@ -272,62 +326,143 @@ def ingest_transaction(
             "Controlled replay simulation is not enabled; replay_mode cannot bypass security.",
         )
 
-    _validate_request_schema(event)
+    try:
+        _validate_request_schema(event)
 
-    src_bank = event["src_bank"]
-    if not verify_message(
-        src_bank,
-        TXN_MSG_TYPE,
-        event,
-        event["mac"],
-        event["auth_key_version"],
-    ):
-        raise TransactionRejectedError(
-            "ERR_INVALID_MAC", 401, "Bank HMAC message authentication failed."
-        )
+        src_bank = event["src_bank"]
+        if not verify_message(
+            src_bank,
+            TXN_MSG_TYPE,
+            event,
+            event["mac"],
+            event["auth_key_version"],
+        ):
+            raise TransactionRejectedError(
+                "ERR_INVALID_MAC", 401, "Bank HMAC message authentication failed."
+            )
 
-    server_now = validate_timestamp(event["ts"], now_ts=now_ts, max_skew_sec=max_skew_sec)
-    expires_ts = max(server_now, event["ts"]) + max_skew_sec + 60
-    payload_sha256 = compute_business_payload_hash(event)
-    src_token, dst_token = _resolve_tokens(event, token_version)
+        server_now = validate_timestamp(event["ts"], now_ts=now_ts, max_skew_sec=max_skew_sec)
+        expires_ts = max(server_now, event["ts"]) + max_skew_sec + 60
+        payload_sha256 = compute_business_payload_hash(event)
+        src_token, dst_token = _resolve_tokens(event, token_version)
 
-    paths = resolve_db_paths(data_dir)
-    with attached_transaction(
-        paths.bank_dbs[src_bank],
-        {"hub": paths.hub_db},
-        data_dir=paths.data_dir,
-    ) as conn:
-        consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="main")
-        consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="hub")
+        paths = resolve_db_paths(data_dir)
+        with attached_transaction(
+            paths.bank_dbs[src_bank],
+            {"hub": paths.hub_db},
+            data_dir=paths.data_dir,
+        ) as conn:
+            consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="main")
+            consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="hub")
 
-        cached = lookup_idempotency(
-            conn, src_bank, event["idempotency_key"], payload_sha256
-        )
-        if cached is not None:
-            return cached
+            cached = lookup_idempotency(
+                conn, src_bank, event["idempotency_key"], payload_sha256
+            )
+            if cached is not None:
+                return cached
 
-        dst_bank = event["dst_bank"]
-        local_src_ref = event.get("src_account") or src_token
-        local_dst_ref = (
-            event["dst_account"]
-            if dst_bank == src_bank and event.get("dst_account")
-            else dst_token
-        )
+            dst_bank = event["dst_bank"]
+            local_src_ref = event.get("src_account") or src_token
+            local_dst_ref = (
+                event["dst_account"]
+                if dst_bank == src_bank and event.get("dst_account")
+                else dst_token
+            )
 
-        try:
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO main.transactions (
+                        txn_id, src_bank, dst_bank, src_account, dst_account,
+                        amount_paise, currency, channel, timestamp, status
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event["txn_id"],
+                        src_bank,
+                        dst_bank,
+                        local_src_ref,
+                        local_dst_ref,
+                        event["amount_paise"],
+                        "INR",
+                        event["channel"],
+                        event["ts"],
+                        PENDING_STATUS,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise TransactionRejectedError(
+                    "ERR_DUPLICATE_TXN_ID",
+                    409,
+                    f"Transaction ID '{event['txn_id']}' already exists.",
+                ) from exc
+
+            audit_rec = append_audit_event(
+                conn,
+                actor_type="BANK",
+                actor_id=src_bank,
+                action="TRANSACTION_ACCEPTED",
+                target_type="TRANSACTION",
+                target_id=event["txn_id"],
+                details={
+                    "src_bank": src_bank,
+                    "dst_bank": dst_bank,
+                    "src_token": src_token,
+                    "dst_token": dst_token,
+                    "amount_paise": event["amount_paise"],
+                    "status": PENDING_STATUS,
+                },
+                timestamp=server_now,
+                schema="hub",
+            )
+
+            response: dict[str, Any] = {
+                "txn_id": event["txn_id"],
+                "status": PENDING_STATUS,
+                "idempotent_replay": False,
+                "amount_paise": event["amount_paise"],
+                "currency": "INR",
+                "src_bank": src_bank,
+                "dst_bank": dst_bank,
+                "src_account_token": src_token,
+                "dst_account_token": dst_token,
+                "token_version": token_version,
+                "idempotency_key": event["idempotency_key"],
+                "ts": event["ts"],
+                "audit_event_id": audit_rec["event_id"],
+            }
+
             conn.execute(
                 """
-                INSERT INTO main.transactions (
-                    txn_id, src_bank, dst_bank, src_account, dst_account,
-                    amount_paise, currency, channel, timestamp, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO main.idempotency_records (
+                    bank_id, idempotency_key, payload_sha256,
+                    response_json, status_code, created_ts
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    src_bank,
+                    event["idempotency_key"],
+                    payload_sha256,
+                    json.dumps(response, sort_keys=True, separators=(",", ":")),
+                    200,
+                    server_now,
+                ),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO hub.tokenized_edges (
+                    edge_id, txn_id, src_token, dst_token, src_bank, dst_bank,
+                    amount_paise, currency, channel, timestamp, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"edge_{event['txn_id']}",
                     event["txn_id"],
+                    src_token,
+                    dst_token,
                     src_bank,
                     dst_bank,
-                    local_src_ref,
-                    local_dst_ref,
                     event["amount_paise"],
                     "INR",
                     event["channel"],
@@ -335,65 +470,21 @@ def ingest_transaction(
                     PENDING_STATUS,
                 ),
             )
-        except sqlite3.IntegrityError as exc:
-            raise TransactionRejectedError(
-                "ERR_DUPLICATE_TXN_ID",
-                409,
-                f"Transaction ID '{event['txn_id']}' already exists.",
-            ) from exc
 
-        response: dict[str, Any] = {
-            "txn_id": event["txn_id"],
-            "status": PENDING_STATUS,
-            "idempotent_replay": False,
-            "amount_paise": event["amount_paise"],
-            "currency": "INR",
-            "src_bank": src_bank,
-            "dst_bank": dst_bank,
-            "src_account_token": src_token,
-            "dst_account_token": dst_token,
-            "token_version": token_version,
-            "idempotency_key": event["idempotency_key"],
-            "ts": event["ts"],
+            return response
+    except TransactionRejectedError as exc:
+        action_map = {
+            "ERR_INVALID_MAC": "INVALID_AUTHENTICATION",
+            "ERR_REPLAY_NONCE": "REPLAY_REJECTED",
+            "ERR_TS_SKEW": "TIMESTAMP_REJECTED",
+            "ERR_IDEMPOTENCY_MISMATCH": "IDEMPOTENCY_CONFLICT",
+            "ERR_DUPLICATE_TXN_ID": "DUPLICATE_TXN_REJECTED",
         }
-
-        conn.execute(
-            """
-            INSERT INTO main.idempotency_records (
-                bank_id, idempotency_key, payload_sha256,
-                response_json, status_code, created_ts
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                src_bank,
-                event["idempotency_key"],
-                payload_sha256,
-                json.dumps(response, sort_keys=True, separators=(",", ":")),
-                200,
-                server_now,
-            ),
+        _record_security_rejection(
+            action_map.get(exc.code, "TRANSACTION_REJECTED"),
+            event,
+            exc.code,
+            data_dir=data_dir,
+            now_ts=now_ts,
         )
-
-        conn.execute(
-            """
-            INSERT INTO hub.tokenized_edges (
-                edge_id, txn_id, src_token, dst_token, src_bank, dst_bank,
-                amount_paise, currency, channel, timestamp, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                f"edge_{event['txn_id']}",
-                event["txn_id"],
-                src_token,
-                dst_token,
-                src_bank,
-                dst_bank,
-                event["amount_paise"],
-                "INR",
-                event["channel"],
-                event["ts"],
-                PENDING_STATUS,
-            ),
-        )
-
-        return response
+        raise

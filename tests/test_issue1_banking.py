@@ -547,3 +547,25 @@ def test_replay_mode_cannot_bypass_security_and_transport_excluded_from_hash(ban
     with pytest.raises(TransactionRejectedError) as exc:
         ingest_transaction(ev1, replay_mode=True, data_dir=data_dir, now_ts=FIXED_NOW)
     assert exc.value.code == "ERR_REPLAY_MODE_UNSUPPORTED"
+
+
+def test_databases_use_delete_journal_and_full_sync_for_attach_atomicity(banking_env):
+    data_dir, _, _ = banking_env
+    for bank in BANK_ORDER:
+        conn = get_bank_connection(bank, data_dir=data_dir)
+        try:
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            sync = conn.execute("PRAGMA synchronous;").fetchone()[0]
+            assert str(mode).lower() == "delete"
+            assert int(sync) == 2  # FULL
+        finally:
+            conn.close()
+
+    hub_conn = get_hub_connection(data_dir=data_dir)
+    try:
+        mode = hub_conn.execute("PRAGMA journal_mode;").fetchone()[0]
+        sync = hub_conn.execute("PRAGMA synchronous;").fetchone()[0]
+        assert str(mode).lower() == "delete"
+        assert int(sync) == 2  # FULL
+    finally:
+        hub_conn.close()

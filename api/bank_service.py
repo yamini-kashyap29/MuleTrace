@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from api.db import get_bank_connection, get_hub_connection
+from api.db import attached_transaction, resolve_db_paths
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -122,12 +122,14 @@ def consume_nonce(
     nonce: str,
     received_ts: int,
     expires_ts: int,
+    *,
+    schema: str = "main",
 ) -> None:
     """Persist ``(bank_id, nonce)`` or raise ``ERR_REPLAY_NONCE`` if already seen."""
     try:
         conn.execute(
-            """
-            INSERT INTO seen_nonces (bank_id, nonce, received_ts, expires_ts)
+            f"""
+            INSERT INTO {schema}.seen_nonces (bank_id, nonce, received_ts, expires_ts)
             VALUES (?, ?, ?, ?)
             """,
             (bank_id, nonce, received_ts, expires_ts),
@@ -172,18 +174,6 @@ def lookup_idempotency(
     cached = json.loads(row["response_json"])
     cached["idempotent_replay"] = True
     return cached
-
-
-def _begin_immediate(conn: sqlite3.Connection, retries: int = 5) -> None:
-    for attempt in range(retries):
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" in str(exc).lower() and attempt < retries - 1:
-                time.sleep(0.01 * (attempt + 1))
-                continue
-            raise
 
 
 def _validate_request_schema(event: dict[str, Any]) -> None:
@@ -301,22 +291,19 @@ def ingest_transaction(
     payload_sha256 = compute_business_payload_hash(event)
     src_token, dst_token = _resolve_tokens(event, token_version)
 
-    bank_conn = get_bank_connection(src_bank, data_dir=data_dir)
-    hub_conn = get_hub_connection(data_dir=data_dir)
-
-    try:
-        _begin_immediate(bank_conn)
-        _begin_immediate(hub_conn)
-
-        consume_nonce(bank_conn, src_bank, event["nonce"], server_now, expires_ts)
-        consume_nonce(hub_conn, src_bank, event["nonce"], server_now, expires_ts)
+    paths = resolve_db_paths(data_dir)
+    with attached_transaction(
+        paths.bank_dbs[src_bank],
+        {"hub": paths.hub_db},
+        data_dir=paths.data_dir,
+    ) as conn:
+        consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="main")
+        consume_nonce(conn, src_bank, event["nonce"], server_now, expires_ts, schema="hub")
 
         cached = lookup_idempotency(
-            bank_conn, src_bank, event["idempotency_key"], payload_sha256
+            conn, src_bank, event["idempotency_key"], payload_sha256
         )
         if cached is not None:
-            bank_conn.execute("COMMIT")
-            hub_conn.execute("COMMIT")
             return cached
 
         dst_bank = event["dst_bank"]
@@ -328,9 +315,9 @@ def ingest_transaction(
         )
 
         try:
-            bank_conn.execute(
+            conn.execute(
                 """
-                INSERT INTO transactions (
+                INSERT INTO main.transactions (
                     txn_id, src_bank, dst_bank, src_account, dst_account,
                     amount_paise, currency, channel, timestamp, status
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -370,9 +357,9 @@ def ingest_transaction(
             "ts": event["ts"],
         }
 
-        bank_conn.execute(
+        conn.execute(
             """
-            INSERT INTO idempotency_records (
+            INSERT INTO main.idempotency_records (
                 bank_id, idempotency_key, payload_sha256,
                 response_json, status_code, created_ts
             ) VALUES (?, ?, ?, ?, ?, ?)
@@ -387,9 +374,9 @@ def ingest_transaction(
             ),
         )
 
-        hub_conn.execute(
+        conn.execute(
             """
-            INSERT INTO tokenized_edges (
+            INSERT INTO hub.tokenized_edges (
                 edge_id, txn_id, src_token, dst_token, src_bank, dst_bank,
                 amount_paise, currency, channel, timestamp, status
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -409,15 +396,4 @@ def ingest_transaction(
             ),
         )
 
-        bank_conn.execute("COMMIT")
-        hub_conn.execute("COMMIT")
         return response
-    except Exception:
-        if bank_conn.in_transaction:
-            bank_conn.execute("ROLLBACK")
-        if hub_conn.in_transaction:
-            hub_conn.execute("ROLLBACK")
-        raise
-    finally:
-        bank_conn.close()
-        hub_conn.close()

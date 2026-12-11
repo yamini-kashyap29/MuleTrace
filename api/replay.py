@@ -12,8 +12,8 @@ Important constraints:
   unrelated banking databases.
 - Replayed events are explicitly tagged ``synthetic_demo: True`` and never
   represented as real live bank payments.
-- Without active ML/intervention hooks, ingested transactions remain in
-  ``VALIDATED_PENDING_PROCESSING`` (pending review) rather than auto-settling.
+- The read-only ML assessment uses that same isolated directory; unavailable
+  models or insufficient history remain explicit and never auto-settle.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from api.db import (
     init_all_databases,
     resolve_db_paths,
 )
+from api.ml_service import assess_account
 from mulenet.audit import append_audit_event
 from mulenet.privacy import TXN_MSG_TYPE, sign_message
 from scripts.init_banks import initialize_banking_databases
@@ -205,6 +206,12 @@ def run_replay(
 
         # Runs through the real ingestion + HMAC + nonce + idempotency pipeline
         result = ingest_transaction(payload, replay_mode=False, data_dir=rdir, now_ts=now_ts)
+        assessment = assess_account(
+            result["src_bank"],
+            result["src_account_token"],
+            result["ts"],
+            data_dir=rdir,
+        )
         processed.append(
             {
                 "step": step_num,
@@ -215,7 +222,7 @@ def run_replay(
                 "dst_account_token": result["dst_account_token"],
                 "amount_paise": result["amount_paise"],
                 "status": result["status"],
-                "simulated_assessment": "SIMULATED_PENDING_REVIEW",
+                "assessment": assessment,
                 "synthetic_note": tpl["synthetic_note"],
             }
         )

@@ -3,6 +3,8 @@ FastAPI infrastructure routes and Member B/C integration hooks (Feature A5).
 
 Exposes:
 - ``POST /transactions/ingest`` (authenticated bank event ingestion)
+- ``GET  /benchmarks`` (aggregate synthetic ML benchmark)
+- ``GET  /accounts/{account_token}/explain`` (authorized local ML explanation)
 - ``GET  /banks/{bank_code}/status`` (authorized aggregate synthetic bank stats)
 - ``GET  /audit`` (authorized tamper-evident hash-chained audit logs)
 - ``POST /replay/start`` (authorized controlled synthetic replay)
@@ -13,7 +15,9 @@ All routes preserve existing MuleNet endpoints and mount under both ``/`` and ``
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -29,6 +33,7 @@ from api.auth import (
 from api.bank_service import TransactionRejectedError, ingest_transaction
 from api.db import get_bank_connection, get_hub_connection, init_all_databases, resolve_db_paths
 from api.ledger import LedgerError, get_tokenized_edges
+from api.ml_service import ModelRiskAdapter, assess_account
 from api.replay import reset_replay, resolve_replay_dir, run_replay
 from api.scenario_replay import (
     ScenarioReplayError,
@@ -64,20 +69,6 @@ class InterventionPolicyPort(Protocol):
     ) -> dict[str, Any]: ...
 
 
-class SimulatedRiskAdapter:
-    """Deterministic placeholder used until Member B's XGBoost scorer is wired."""
-
-    def predict_risk(self, bank_id: str, account_token: str, context: dict[str, Any]) -> dict[str, Any]:
-        return {
-            "simulated": True,
-            "model": "simulated_stub",
-            "bank_id": bank_id,
-            "account_token": account_token,
-            "risk_score": None,
-            "note": "Simulated adapter: transaction remains pending review.",
-        }
-
-
 class SimulatedInterventionAdapter:
     """Deterministic placeholder used until Member C's intervention module is wired."""
 
@@ -99,7 +90,7 @@ class SimulatedInterventionAdapter:
 
 # Exported hooks for downstream integration (never exposed as unsecured HTTP routes)
 INTEGRATION_HOOKS = {
-    "risk_predictor": SimulatedRiskAdapter(),
+    "risk_predictor": ModelRiskAdapter(),
     "intervention_policy": SimulatedInterventionAdapter(),
     "authorize_ledger_action": authorize_ledger_action,
     "get_tokenized_edges": get_tokenized_edges,
@@ -175,6 +166,7 @@ class ScenarioResetRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 infra_router = APIRouter()
+BENCHMARK_PATH = Path(__file__).resolve().parents[1] / "artifacts" / "b4_benchmark.json"
 
 
 def _data_dir(request: Request) -> Path | None:
@@ -220,6 +212,50 @@ def post_ingest_transaction(
             detail={"error": "ERR_PRIVACY_UNCONFIGURED", "detail": str(exc)},
         ) from exc
 
+    assessment = INTEGRATION_HOOKS["risk_predictor"].predict_risk(
+        res["src_bank"],
+        res["src_account_token"],
+        {
+            "prediction_cutoff": min(res["ts"], int(time.time())),
+            "transaction_id": res["txn_id"],
+            "data_dir": data_dir,
+        },
+    )
+    if (
+        assessment["available"]
+        and not assessment["assessment_incomplete"]
+        and not res["idempotent_replay"]
+    ):
+        intervention = INTEGRATION_HOOKS["intervention_policy"].recommend_action(
+            res["src_account_token"],
+            assessment["risk_score"],
+            [],
+        )
+        intervention = {**intervention, "auto_settled": False}
+    else:
+        intervention = {
+            "simulated": True,
+            "account_token": res["src_account_token"],
+            "recommended_level": "PENDING_REVIEW",
+            "auto_settled": False,
+            "edge_count": 0,
+            "note": (
+                "Idempotent retry: intervention evaluation was not repeated."
+                if res["idempotent_replay"]
+                else "Assessment is incomplete or unavailable; transaction remains pending review."
+            ),
+        }
+    assessment["intervention"] = intervention
+    assessment.update(
+        {
+            "simulated": bool(intervention.get("simulated", False)),
+            "recommended_level": intervention.get("recommended_level", "PENDING_REVIEW"),
+            "auto_settled": False,
+            "edge_count": int(intervention.get("edge_count", 0)),
+            "note": intervention.get("note"),
+        }
+    )
+
     # Omit idempotency_key echo beyond standard privacy-reduced response
     return {
         "txn_id": res["txn_id"],
@@ -234,12 +270,87 @@ def post_ingest_transaction(
         "token_version": res["token_version"],
         "ts": res["ts"],
         "audit_event_id": res.get("audit_event_id"),
-        "assessment": INTEGRATION_HOOKS["intervention_policy"].recommend_action(
-            res["src_account_token"],
-            None,
-            [],
-        ),
+        "assessment": assessment,
     }
+
+
+@infra_router.get("/benchmarks")
+def get_ml_benchmarks() -> dict[str, Any]:
+    """Return the committed synthetic chronological benchmark report."""
+    try:
+        report = json.loads(BENCHMARK_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "ERR_BENCHMARK_UNAVAILABLE",
+                "detail": "Run scripts/benchmark_ml.py to generate the benchmark report.",
+            },
+        ) from exc
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "ERR_BENCHMARK_INVALID", "detail": "Benchmark report could not be loaded."},
+        ) from exc
+    results = report.get("results") if isinstance(report, dict) else None
+    protocol = report.get("protocol", {}) if isinstance(report, dict) else None
+    if (
+        not isinstance(results, list)
+        or not isinstance(protocol, dict)
+        or any(
+            not isinstance(row, dict) or not isinstance(row.get("model"), str)
+            for row in results
+        )
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "ERR_BENCHMARK_INVALID", "detail": "Benchmark report has an invalid structure."},
+        )
+
+    labels = {
+        "typology_rule": "Rule-Based",
+        "per_bank_xgboost": "XGBoost",
+        "FedGraphSAGE": "FedGraphSAGE",
+        "integrated_hybrid": "Hybrid MuleTrace",
+    }
+    report["results"] = [
+        {**result, "name": labels.get(result["model"], result["model"])}
+        for result in results
+    ]
+    report["split_mode"] = "chronological"
+    report["funds_intercepted_pct"] = None
+    report["funds_interception_note"] = protocol.get(
+        "fund_interception_note",
+        "Not measured; the fund-tracing track is not integrated into this benchmark.",
+    )
+    return report
+
+
+@infra_router.get("/accounts/{account_token}/explain")
+def get_account_ml_explanation(
+    account_token: str,
+    request: Request,
+    bank_id: str = Query(...),
+    identity: AnalystIdentity = Depends(require_auditor_or_analyst),
+) -> dict[str, Any]:
+    """Return bank-local SHAP details to an authorized analyst or auditor."""
+    if bank_id not in SUPPORTED_BANKS:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "ERR_INVALID_BANK", "detail": f"Unsupported bank '{bank_id}'."},
+        )
+    result = assess_account(
+        bank_id,
+        account_token,
+        int(time.time()),
+        data_dir=_data_dir(request),
+        include_shap=True,
+    )
+    result["authenticated_as"] = {
+        "analyst_id": identity.analyst_id,
+        "role": identity.role,
+    }
+    return result
 
 
 @infra_router.get("/banks/{bank_code}/status")

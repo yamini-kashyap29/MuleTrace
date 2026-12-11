@@ -209,8 +209,8 @@ Strict chronological order (`t_next >= t_arrival`) and exact integer-paise conse
   ```
   `customer_statement` and `account_id` are stored **only** in `bank_HDFC.db:local_appeals`. `hub.db:hub_appeal_status` receives only `{appeal_id, case_id, account_token, bank_id, reason_code, status, created_ts}`.
 - **`POST /appeals/{appeal_id}/resolve`** -> Request: `{"resolution": "OVERTURN" | "UPHOLD", "analyst_id": "analyst_01", "reviewer_note": "..."}`.
-- **`GET /accounts/{account_id}/explain`** -> Returns local XGBoost + FedGraphSAGE + propagated scores + `shap.top_contributors[]` (`feature`, `value`, `shap_value`, `direction`).
-- **`GET /benchmarks`** -> Chronological test comparison (`Rule-Based`, `Single-Bank XGBoost`, `MuleNet FedGraphSAGE`, `MuleTrace Hybrid`) including `pr_auc`, `recall@1%fpr`, `ring_recall`, `funds_intercepted_pct`, `split_mode: "chronological"`.
+- **`GET /accounts/{account_token}/explain?bank_id=HDFC`** -> Requires an `ANALYST`, `AUDITOR`, or `ADMIN` bearer credential. Resolves the token only in that bank's local database and returns the local XGBoost score, evidence availability, feature coverage, allowlisted reason codes, and authorized SHAP details. Graph and propagated evidence are explicitly unavailable unless supplied by trusted server context. Detailed feature values are not returned by transaction ingestion.
+- **`GET /benchmarks`** -> Aggregate chronological synthetic test comparison (`Rule-Based`, `XGBoost`, `FedGraphSAGE`, `Hybrid MuleTrace`) including `pr_auc`, `recall@1%fpr`, `ring_recall`, `funds_intercepted_pct` (null when unmeasured), and `split_mode: "chronological"`. Results are from the committed benchmark report, not a production-performance guarantee.
 - **`GET /audit?verify_chain=true`** -> Returns hash-chained audit entries + `chain_valid: true|false`.
 
 #### Stage 7 implementation delta

@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import os
 import secrets
-import shutil
 import sys
 import time
 from pathlib import Path
@@ -123,6 +122,14 @@ def _ensure_replay_ready(rdir: Path, session_id: str) -> int:
             "SELECT cursor FROM replay_sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
+        other_sessions = conn.execute(
+            "SELECT session_id FROM replay_sessions WHERE session_id != ? LIMIT 1",
+            (session_id,),
+        ).fetchone()
+        if other_sessions is not None:
+            raise ValueError(
+                "The legacy replay directory supports one session only; use the isolated scenario replay API."
+            )
         if row is None:
             now_ts = int(time.time())
             conn.execute(
@@ -262,6 +269,7 @@ def reset_replay(
     *,
     session_id: str = DEFAULT_SESSION_ID,
     replay_dir: str | Path | None = None,
+    primary_data_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Reset ONLY the isolated synthetic replay session directory and state.
@@ -270,14 +278,51 @@ def reset_replay(
     the same path.
     """
     rdir = resolve_replay_dir(replay_dir)
-    primary_dir = resolve_db_paths(None).data_dir
-    if rdir.resolve() == primary_dir.resolve():
+    if rdir.is_symlink():
+        raise ValueError("Refusing to reset a replay directory symlink.")
+    resolved_replay = rdir.resolve()
+    protected_dirs = [resolve_db_paths(None).data_dir.resolve()]
+    if primary_data_dir is not None:
+        protected_dirs.append(resolve_db_paths(primary_data_dir).data_dir.resolve())
+    if (
+        resolved_replay == Path(resolved_replay.anchor)
+        or any(
+            resolved_replay == primary_dir or resolved_replay in primary_dir.parents
+            for primary_dir in protected_dirs
+        )
+    ):
         raise ValueError(
-            "Refusing to reset primary banking data directory as a replay session."
+            "Refusing to reset a filesystem root, primary banking directory, or its parent."
         )
 
-    if rdir.exists():
-        shutil.rmtree(rdir)
+    paths = resolve_db_paths(rdir)
+    if paths.banks_dir.is_symlink() or paths.banks_dir.resolve().parent != resolved_replay:
+        raise ValueError("Refusing to reset a replay bank directory symlink.")
+    if paths.hub_db.is_symlink():
+        raise ValueError("Refusing to reset a replay hub database symlink.")
+    if paths.hub_db.exists():
+        conn = get_hub_connection(data_dir=rdir)
+        try:
+            has_sessions = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'replay_sessions'"
+            ).fetchone()
+            if has_sessions is not None:
+                other_session = conn.execute(
+                    "SELECT session_id FROM replay_sessions WHERE session_id != ? LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if other_session is not None:
+                    raise ValueError(
+                        "Refusing to reset a replay directory containing another session."
+                    )
+        finally:
+            conn.close()
+    for db_path in [paths.hub_db, *paths.bank_dbs.values()]:
+        for file_path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            if file_path.is_symlink():
+                raise ValueError("Refusing to reset replay database symlinks.")
+            if file_path.is_file():
+                file_path.unlink()
 
     initialize_banking_databases(data_dir=rdir, use_fixture_only=True)
     now_ts = int(time.time())

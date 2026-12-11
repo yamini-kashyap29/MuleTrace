@@ -196,6 +196,80 @@ selected on validation data; test metrics are written to
 `artifacts/b3_benchmark.json`. Scores are rankings, not calibrated fraud
 probabilities. Fund interception is not measured by this benchmark.
 
+### B4 — ML API integration
+
+Train the per-bank XGBoost models from the deterministic synthetic simulator:
+
+```powershell
+python scripts\train_xgb.py --accounts 2000 --output artifacts\xgb
+$env:MULETRACE_XGB_MODEL_DIR = "artifacts\xgb"
+```
+
+The script writes `xgb_HDFC.json`, `xgb_ICIC.json`, `xgb_PYTM.json`,
+`xgb_SBIN.json` and matching metadata files. Model files are generated locally
+and are not committed. The API loads the bank-specific model on demand from
+`MULETRACE_XGB_MODEL_DIR` (default: `artifacts\xgb`).
+
+Run the API from the repository root:
+
+```powershell
+python -m uvicorn api.main:app --reload --port 8000
+```
+
+`POST /transactions/ingest` returns the local XGBoost score, evidence
+availability, approved SHAP reason codes, `missing_features`,
+`feature_coverage` and `assessment_incomplete`. The score is the uncalibrated
+XGBoost `predict_proba` output, not a calibrated fraud probability. Inference
+reads only the sender's bank database, resolves the account token there, and
+uses completed local transfers strictly before the earlier of the signed
+transaction timestamp and current server time. It
+excludes pending, held, cancelled and released records; settled transfers are eligible only when
+their settlement timestamp is also before the cutoff. The existing B1 feature
+builder and feature units are reused. The bank database does not currently
+contain KYC or account-opening metadata, so those model inputs use B1's
+zero-default compatibility behavior and are reported as missing. Fewer than
+two completed local transactions, a missing model, or an inference failure
+produces an explicitly unavailable/incomplete assessment. Incomplete evidence
+keeps the transaction pending review; it does not settle or restrict funds.
+Graph evidence is currently reported unavailable. Propagated evidence is
+accepted only from trusted server context and is never read from client request
+fields. The live API does not use the population percentile combiner on a
+single account.
+
+The following endpoints are mounted both at the root and under `/api`:
+
+```text
+GET /benchmarks
+GET /accounts/{account_token}/explain?bank_id=HDFC
+```
+
+`/benchmarks` serves the generated synthetic report at
+`artifacts\b4_benchmark.json`. Generate or refresh it with:
+
+```powershell
+python scripts\benchmark_ml.py --accounts 2000 --rings 30 --output artifacts\b4_benchmark.json
+```
+
+The account explanation endpoint requires an authenticated analyst, auditor
+or admin. Detailed local feature values and SHAP contributions are returned
+only by that authorized endpoint; transaction ingestion exposes allowlisted
+reason codes only.
+
+The B4 run on 2,000 synthetic accounts (1,200 train / 300 validation / 500
+test; 160 test positives) produced:
+
+| Model | PR-AUC | Recall @5% FPR | Ring recall @5% alert budget | Precision @5% |
+|---|---:|---:|---:|---:|
+| Rule-Based | 0.4135 | 0.1375 | 0.5652 | 0.88 |
+| XGBoost | 0.6436 | 0.3938 | 0.6957 | 0.92 |
+| FedGraphSAGE | 0.2849 | 0.0375 | 0.3043 | 0.28 |
+| Hybrid MuleTrace | 0.5251 | 0.2063 | 0.4348 | 0.60 |
+
+These are results from one synthetic run, not production guarantees. Validation
+selected hybrid weights of 0.65 XGBoost / 0.25 graph / 0.10 propagated. The
+hybrid did not outperform XGBoost in this run; fund interception was not
+measured because tracing is not integrated into the benchmark.
+
 ---
 
 ## Pipeline

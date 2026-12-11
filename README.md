@@ -184,6 +184,18 @@ python scripts/run_pipeline.py --dp 0.01   # federated with DP noise on updates
 python scripts/dp_sweep.py                 # privacy/utility curve
 ```
 
+### Synthetic ML comparison
+
+```bash
+python scripts/benchmark_ml.py --accounts 2000 --rings 30
+```
+
+This compares the typology rule, per-bank XGBoost, FedGraphSAGE and a hybrid
+score on chronological, ring-disjoint synthetic cohorts. Hybrid weights are
+selected on validation data; test metrics are written to
+`artifacts/b3_benchmark.json`. Scores are rankings, not calibrated fraud
+probabilities. Fund interception is not measured by this benchmark.
+
 ---
 
 ## Pipeline

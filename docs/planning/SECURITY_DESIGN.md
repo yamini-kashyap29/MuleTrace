@@ -44,24 +44,18 @@ MuleTrace operates under simulated Indian banking constraints (DPDP Act 2023, RB
   Example: tok_v1_8a3f91c04e7b2d1a9c04e211
   ```
 - **Computation:**
-  Canonical JSON array `[version, bank_id, account_id]` serialized with `separators=(",", ":")` (preventing delimiter collisions) and signed with exact 32-byte (64-hex-char) keys from `MULETRACE_TOKEN_KEYS[version]`:
-  `digest = hmac.new(key_bytes, json.dumps([version, bank_id, account_id], separators=(",", ":")).encode("utf-8"), hashlib.sha256).hexdigest()[:24]`
-- **Rotation Behavior:** `version` defaults to `"v1"`. Multiple key versions (`v1`, `v2`) can coexist in `MULETRACE_TOKEN_KEYS`; tokenization keys remain consistent across restarts and must never be auto-generated per startup.
+  `digest = hmac.new(TOKEN_KEYS[version], f"{version}:{bank_id}:{account_id}".encode("utf-8"), hashlib.sha256).hexdigest()[:24]`
+- **Rotation Behavior:** `ACTIVE_TOKEN_KEY_VERSION` defaults to `"v1"`. Verification/lookup helpers can accept multiple active key versions (`v1`, `v2`) during rotation without exposing raw IDs.
 
 ### 3.2 Separate Bank-Specific HMAC Message Authentication
 - **Purpose:** Ensure only Bank `B` can originate transactions or risk signals claiming `src_bank = B` / `bank_id = B`, and detect any payload modification.
-- **Key Separation:** Each bank owns an independent 32-byte (64-hex-char) secret keyring (`MULETRACE_BANK_AUTH_KEYS[bank_id][key_version]`) for `HDFC`, `ICIC`, `PYTM`, `SBIN`, validated to be strictly distinct across banks and disjoint from `MULETRACE_TOKEN_KEYS`.
-- **Canonical JSON Envelope Signed (`src/mulenet/privacy.py:canonicalize_message`):**
-  ```json
-  {
-    "auth_key_version": "k1",
-    "bank_id": "HDFC",
-    "msg_type": "TXN_INGEST",
-    "payload": { "...all fields except mac, sorted keys, compact JSON, allow_nan=False..." }
-  }
+- **Key Separation:** Each bank owns an independent secret keyring (`MULETRACE_BANK_AUTH_KEYS[bank_id][key_version]`), e.g. `HDFC`, `ICIC`, `PYTM`, `SBIN` each have distinct secrets.
+- **Canonical String Signed:**
+  ```text
+  {auth_key_version}|{bank_id}|{msg_type}|{idempotency_key}|{nonce}|{ts}|{canonical_sorted_payload_json}
   ```
-- **Verification:** `hmac.compare_digest()` constant-time check over the 64-char lowercase hex MAC; verifies `src_bank`/`bank_id`/`origin_bank` matches `bank_id`.
-- **Failure Mode:** Any invalid or missing `mac`, unknown `auth_key_version`, or cross-bank key mismatch returns `401 Unauthorized` (`ERR_INVALID_MAC`) and logs a sanitized `INVALID_AUTHENTICATION` event to `hub.db:audit_logs`.
+- **Headers / Envelope Fields:** `bank_id`, `auth_key_version`, `nonce`, `ts`, `mac` (`hmac.compare_digest` constant-time verification).
+- **Failure Mode:** Any invalid or missing `mac`, unknown `auth_key_version`, or cross-bank key mismatch returns `401 Unauthorized` (or `403 Forbidden`) and logs a `SIGNATURE_INVALID` event to `audit_logs`.
 
 ### 3.3 Replay Protection & Transaction Idempotency
 - **Timestamp Window:** Incoming live events must satisfy `abs(server_now - event.ts) <= MAX_SKEW_SEC` (configurable, e.g., `300s` in live mode; replay mode uses an explicit `replay_session_id` + monotonically sequenced `nonce` verified by the replay harness).
@@ -70,11 +64,9 @@ MuleTrace operates under simulated Indian banking constraints (DPDP Act 2023, RB
   - Exact retry (`same idempotency_key` + `same payload_sha256`) returns the stored response idempotently without re-executing scoring, ledger updates, or signal emission.
   - Mutated retry (`same idempotency_key` + `different payload_sha256`) returns `409 Conflict` (`ERR_IDEMPOTENCY_MISMATCH`) and logs a tampering alert.
 
-### 3.4 Integer Paise Financial Arithmetic & Held Funds
+### 3.4 Integer Paise Financial Arithmetic
 - **Rule:** All currency amounts in SQLite, Python domain models, tracing, holds, and API contracts are represented strictly as integer **paise** (`amount_paise: int`, where `₹1.00 = 100 paise`).
-- **Conversion Boundary:** Legacy batch files (`transactions_clean.parquet` which stores float `amount_inr`) are converted once at DB seeding via `Decimal` arithmetic (`inr_to_paise()` with `ROUND_HALF_UP`).
-- **Available Balance & Holds:** `balance_paise` is total balance including reserved funds; `available_paise = balance_paise - reserved_paise` with SQLite `CHECK (reserved_paise <= balance_paise)`. `HELD` funds remain at the sender bank (`0` credited to receiver) with bounded `hold_expires_ts`.
-- **Single-Host Multi-DB Atomicity:** Cross-database ingestion and ledger settlement/hold operations use ONE SQLite connection with `ATTACH DATABASE`, `DELETE` rollback-journal mode, `PRAGMA synchronous = FULL`, `BEGIN IMMEDIATE`, and one `COMMIT` (not distributed two-phase commit).
+- **Conversion Boundary:** Legacy batch files (`transactions_clean.parquet` which stores float `amount_inr`) are converted once at DB seeding via `int(round(amount_inr * 100))`.
 - **Conservation Guarantee:** `sum(retained_paise) + sum(held_paise) + sum(cashed_out_paise) == seed_amount_paise` with **zero** tolerance (`discrepancy_paise == 0`).
 
 ### 3.5 Strict Separation of Local Records & Shared Intelligence
@@ -88,20 +80,19 @@ MuleTrace operates under simulated Indian banking constraints (DPDP Act 2023, RB
 | Privacy-reduced risk signal (`risk`, `velocity_band`, `typology_flags`, `amount_band_paise`) | Emitted outbound | Yes |
 | Structured appeal metadata (`appeal_id`, `reason_code`, `status`) | Synced | Yes |
 
-### 3.6 Server-Side Analyst Authorization Before Debit Restrictions
-- **Credential Authentication (`api/auth.py`):** Protected endpoints require `Authorization: Bearer <analyst_id>:<64_hex_secret>` verified against `MULETRACE_ANALYST_KEYS` via `hmac.compare_digest()`. Client-supplied `analyst_id`/`actor_id` fields in JSON bodies are ignored.
-- **Capability Isolation (`api/ledger.py`):** Only verified server-side gates (`authorize_ledger_action()`) may mint a process-sealed `InternalLedgerAuthority`; `issue_internal_authority()` is never exposed via HTTP.
-- **Four Intervention Tiers (Member C Policy):**
+### 3.6 Analyst Authorization Before Debit Restrictions
+- **Four Intervention Tiers:**
   1. `MONITOR` — Passive telemetry; no customer impact.
   2. `VERIFY` — Step-up KYC / confirmation challenge; no debit freeze.
-  3. `RESTRICT` — **Account-level outbound debit restriction** (simulated).
-  4. `RECOMMEND_LIEN` — **Statutory lien recommendation on estimated tainted paise** (simulated).
-- **Authorization Gate:** Without active ML/policy integration, ingested transactions remain `VALIDATED_PENDING_PROCESSING`. Account-level restrictions require verified analyst approval.
+  3. `RESTRICT` — **Account-level outbound debit restriction**.
+  4. `RECOMMEND_LIEN` — **Statutory lien recommendation on estimated tainted paise**.
+- **Authorization Gate:**
+  - When ML + propagation exceeds `RESTRICT` or `RECOMMEND_LIEN` thresholds, the system creates an intervention record in `PENDING_ANALYST_AUTH` state and may flag/stage an individual risky transfer as `PENDING_REVIEW_HOLD` (configurable simulated transaction-level hold) without locking the entire customer account's debit capability.
+  - Account status in `bank_{BANK}.db` only transitions to `RESTRICTED` or `LIEN_ACTIVE` **after** an authenticated analyst submits `APPROVE` via `POST /interventions/{case_id}/decision` with a non-empty `analyst_id` and `rationale`.
 
-### 3.7 Tamper-Evident Hash-Chained Audit Log (`src/mulenet/audit.py`)
-- Each row in `hub.db:audit_logs` stores contiguous `seq`, `prev_hash` (`"0"*64` for genesis), and `entry_hash = sha256(json([seq, event_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json, prev_hash]))`.
-- Financial state changes and their success audit entries commit inside the same `ATTACH` `BEGIN IMMEDIATE` transaction so failed/rolled-back operations leave zero misleading success entries.
-- **Limitation:** This unanchored local hash chain is **tamper-evident** (detects in-chain edits, gaps, and intermediate deletions), not globally immutable or non-repudiable against full-file rewrites or tail truncation by a filesystem attacker.
+### 3.7 Hash-Chained Append-Only Audit Log
+- Each row in `audit_logs` stores `prev_hash` (the `entry_hash` of `seq - 1`, or `"0"*64` for genesis) and `entry_hash = sha256(f"{seq}|{event_id}|{ts}|{actor_type}|{actor_id}|{action}|{target_type}|{target_id}|{canonical_details}|{prev_hash}")`.
+- Any manual modification or deletion of an intermediate row breaks `verify_audit_chain()`.
 
 ### 3.8 Chronological Model Evaluation (Zero Data Leakage)
 - Replace random `train_test_split` in XGBoost & MuleTrace evaluation with chronological cutoffs based on transaction/account activity timestamps (`train_ts <= T1 < val_ts <= T2 < test_ts`).

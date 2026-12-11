@@ -19,7 +19,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
-from .routers_infra import infra_router
 from .store import STORE, records
 
 app = FastAPI(title="MuleNet", version="0.4.0")
@@ -119,8 +118,6 @@ def note(account_id: str):
 
 app.include_router(api)
 app.include_router(api, prefix="/api")
-app.include_router(infra_router)
-app.include_router(infra_router, prefix="/api")
 
 # if the dashboard has been built, serve it from here too so the whole thing
 # runs on one port. mounted last, otherwise it swallows the api routes.

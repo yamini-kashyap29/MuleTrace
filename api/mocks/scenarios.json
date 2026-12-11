@@ -1,0 +1,598 @@
+{
+  "contract_version": "1.0",
+  "synthetic_data_mode": "MOCK",
+  "amount_mode": "EXACT_SYNTHETIC",
+  "scenarios": [
+    {
+      "scenario_id": "SCN-01",
+      "name": "Valid cross-bank transaction",
+      "description": "Authenticated synthetic input is accepted for processing; acceptance alone is not a settled credit.",
+      "risk_signals": [
+        {
+          "contract_version": "1.0",
+          "account_token": "tok_mock_pytm_001",
+          "bank": "PYTM",
+          "observation_ts": 1765450000,
+          "observation_order": 2,
+          "score": 0.18,
+          "model_provenance": {
+            "model_name": "scenario-risk",
+            "model_version": "fixture-1",
+            "evidence_source": "SCN-01 synthetic fixture"
+          },
+          "approved_reason_codes": [],
+          "propagation_included": false,
+          "evidence_completeness": "COMPLETE",
+          "history_completeness": "COMPLETE",
+          "synthetic_data_mode": "MOCK"
+        }
+      ],
+      "events": [
+        {
+          "contract_version": "1.0",
+          "event_id": "scn01-event-001",
+          "event_order": 1,
+          "txn_id": "SCN01_TXN_001",
+          "event_type": "ACCEPTED",
+          "effective_ts": 1765450000,
+          "initiated_ts": 1765449995,
+          "initiated_order": 0,
+          "src_token": "tok_mock_hdfc_001",
+          "dst_token": "tok_mock_pytm_001",
+          "src_bank": "HDFC",
+          "dst_bank": "PYTM",
+          "currency": "INR",
+          "amount_paise": 1250000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "UPI",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 0,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-01 synthetic fixture",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "VALIDATED_PENDING_PROCESSING",
+          "exit_classification": null
+        }
+      ],
+      "expected": {
+        "accepted": true,
+        "ledger_status": "VALIDATED_PENDING_PROCESSING",
+        "destination_credited_paise": 0,
+        "risk_score": 0.18,
+        "recommended_level": "MONITOR",
+        "automatic_restriction": false
+      }
+    },
+    {
+      "scenario_id": "SCN-02",
+      "name": "Tampered message or wrong bank key",
+      "description": "The signed amount is altered or the wrong bank authentication key is used.",
+      "request_attempt": {
+        "txn_id": "SCN02_TXN_001",
+        "src_bank": "HDFC",
+        "dst_bank": "PYTM",
+        "amount_paise_signed": 1250000,
+        "amount_paise_submitted": 9950000,
+        "currency": "INR",
+        "channel": "UPI",
+        "synthetic_data_mode": "MOCK"
+      },
+      "expected": {
+        "http_status": 401,
+        "error": "ERR_INVALID_MAC",
+        "database_state_changed": false,
+        "automatic_restriction": false
+      }
+    },
+    {
+      "scenario_id": "SCN-03",
+      "name": "Duplicate, retry, and replay",
+      "description": "The event stream represents one accepted business transaction; transport retries do not create extra fund movement.",
+      "events": [
+        {
+          "contract_version": "1.0",
+          "event_id": "scn03-event-001",
+          "event_order": 1,
+          "txn_id": "SCN03_TXN_001",
+          "event_type": "ACCEPTED",
+          "effective_ts": 1765450100,
+          "initiated_ts": 1765450099,
+          "initiated_order": 0,
+          "src_token": "tok_mock_hdfc_002",
+          "dst_token": "tok_mock_pytm_002",
+          "src_bank": "HDFC",
+          "dst_bank": "PYTM",
+          "currency": "INR",
+          "amount_paise": 200000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 0,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-03 synthetic fixture",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "VALIDATED_PENDING_PROCESSING",
+          "exit_classification": null
+        }
+      ],
+      "attempts": {
+        "same_idempotency_same_payload": {
+          "expected_http_status": 200,
+          "idempotent_replay": true,
+          "additional_events": 0
+        },
+        "same_nonce": {
+          "expected_http_status": 409,
+          "error": "ERR_REPLAY_NONCE"
+        },
+        "same_idempotency_different_amount": {
+          "expected_http_status": 409,
+          "error": "ERR_IDEMPOTENCY_MISMATCH"
+        }
+      },
+      "expected": {
+        "distinct_lifecycle_events": 1,
+        "automatic_restriction": false
+      }
+    },
+    {
+      "scenario_id": "SCN-04",
+      "name": "Legitimate high-activity customer",
+      "description": "A synthetic wedding/trader activity pattern can produce a false-positive recommendation; a release/override pathway is available.",
+      "risk_signals": [
+        {
+          "contract_version": "1.0",
+          "account_token": "tok_mock_sbin_legitimate_001",
+          "bank": "SBIN",
+          "observation_ts": 1765450400,
+          "observation_order": 4,
+          "score": 0.89,
+          "model_provenance": {
+            "model_name": "scenario-risk",
+            "model_version": "fixture-1",
+            "evidence_source": "SCN-04 synthetic high-activity fixture"
+          },
+          "approved_reason_codes": [
+            "HIGH_TRANSACTION_VELOCITY"
+          ],
+          "propagation_included": true,
+          "evidence_completeness": "PARTIAL",
+          "history_completeness": "PARTIAL",
+          "synthetic_data_mode": "MOCK"
+        }
+      ],
+      "appeal_fixture": {
+        "reason_code": "BUSINESS_PEAK",
+        "customer_statement": "Synthetic test statement; keep any real appeal text bank-local.",
+        "appeal_text_storage": "BANK_LOCAL_ONLY"
+      },
+      "expected": {
+        "recommended_level": "RESTRICT",
+        "workflow_state": "PENDING_ANALYST_AUTH",
+        "enforced_level": "NONE_PENDING_AUTH",
+        "release_override_decision": "RELEASE",
+        "automatic_account_restriction": false
+      }
+    },
+    {
+      "scenario_id": "SCN-05",
+      "name": "Held synthetic funds and analyst review",
+      "description": "An actual sender-side reservation is evidenced; the risk recommendation itself does not restrict the account.",
+      "opening_balance_paise": {
+        "bank": "PYTM",
+        "account_token": "tok_mock_pytm_suspect_001",
+        "amount_paise": 15000000,
+        "dedicated_synthetic_balance": true
+      },
+      "risk_signals": [
+        {
+          "contract_version": "1.0",
+          "account_token": "tok_mock_pytm_suspect_001",
+          "bank": "PYTM",
+          "observation_ts": 1765450500,
+          "observation_order": 3,
+          "score": 0.974,
+          "model_provenance": {
+            "model_name": "scenario-risk",
+            "model_version": "fixture-1",
+            "evidence_source": "SCN-05 synthetic fixture"
+          },
+          "approved_reason_codes": [
+            "RAPID_FORWARDING"
+          ],
+          "propagation_included": true,
+          "evidence_completeness": "COMPLETE",
+          "history_completeness": "COMPLETE",
+          "synthetic_data_mode": "MOCK"
+        }
+      ],
+      "events": [
+        {
+          "contract_version": "1.0",
+          "event_id": "scn05-event-001",
+          "event_order": 1,
+          "txn_id": "SCN05_TXN_001",
+          "event_type": "HELD",
+          "effective_ts": 1765450500,
+          "initiated_ts": 1765450490,
+          "initiated_order": 0,
+          "src_token": "tok_mock_pytm_suspect_001",
+          "dst_token": "tok_mock_icic_001",
+          "src_bank": "PYTM",
+          "dst_bank": "ICIC",
+          "currency": "INR",
+          "amount_paise": 11500000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": "PYTM",
+          "hold_expires_ts": 1765536900,
+          "reservation_evidence": true,
+          "sender_reserved_paise": 11500000,
+          "destination_credited_paise": 0,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-05 synthetic ledger reservation",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "HELD",
+          "exit_classification": null
+        }
+      ],
+      "intervention": {
+        "combined_risk": 0.974,
+        "attributed_funds_paise": 11500000,
+        "recommended_level": "RECOMMEND_LIEN",
+        "workflow_state": "PENDING_ANALYST_AUTH",
+        "enforced_level": "NONE_PENDING_AUTH"
+      },
+      "expected": {
+        "reservation_bank": "PYTM",
+        "destination_credited_paise": 0,
+        "account_restriction_status": "NOT_RESTRICTED",
+        "automatic_account_restriction": false
+      }
+    },
+    {
+      "scenario_id": "SCN-06",
+      "name": "Cross-bank split, cycle, sender hold, and explicit trace-boundary exit",
+      "description": "Exact synthetic lifecycle fixture. The final exit is a trace-boundary classification, not a claim that funds left an actual bank ledger.",
+      "t0": 1765451000,
+      "dedicated_opening_balance_paise": [
+        {
+          "bank": "HDFC",
+          "account_token": "tok_mock_hdfc_seed_001",
+          "amount_paise": 20000000,
+          "reason": "The standard personal fixture has only 5,000,000 paise; this scenario needs a separate adequately funded synthetic opening balance."
+        }
+      ],
+      "trace_request": {
+        "contract_version": "1.0",
+        "seed_txn_id": "SCN06_SEED_001",
+        "start_ts": 1765451180,
+        "start_order": 1,
+        "as_of_ts": 1765451900,
+        "as_of_order": 5,
+        "synthetic_data_mode": "MOCK",
+        "amount_mode": "EXACT_SYNTHETIC",
+        "history_completeness": "COMPLETE",
+        "scenario_id": "SCN-06",
+        "data_context": "api/mocks/scenarios.json#SCN-06"
+      },
+      "risk_signals": [],
+      "events": [
+        {
+          "contract_version": "1.0",
+          "event_id": "scn06-event-001",
+          "event_order": 1,
+          "txn_id": "SCN06_SEED_001",
+          "event_type": "SETTLED",
+          "effective_ts": 1765451180,
+          "initiated_ts": 1765451170,
+          "initiated_order": 0,
+          "src_token": "tok_mock_hdfc_seed_001",
+          "dst_token": "tok_mock_pytm_001",
+          "src_bank": "HDFC",
+          "dst_bank": "PYTM",
+          "currency": "INR",
+          "amount_paise": 20000000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 20000000,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-06 synthetic ledger fixture",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "SETTLED",
+          "exit_classification": null
+        },
+        {
+          "contract_version": "1.0",
+          "event_id": "scn06-event-002",
+          "event_order": 2,
+          "txn_id": "SCN06_TXN_002",
+          "event_type": "HELD",
+          "effective_ts": 1765451300,
+          "initiated_ts": 1765451290,
+          "initiated_order": 1,
+          "src_token": "tok_mock_pytm_001",
+          "dst_token": "tok_mock_icic_001",
+          "src_bank": "PYTM",
+          "dst_bank": "ICIC",
+          "currency": "INR",
+          "amount_paise": 11500000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": "PYTM",
+          "hold_expires_ts": 1765537700,
+          "reservation_evidence": true,
+          "sender_reserved_paise": 11500000,
+          "destination_credited_paise": 0,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-06 synthetic ledger reservation",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "HELD",
+          "exit_classification": null
+        },
+        {
+          "contract_version": "1.0",
+          "event_id": "scn06-event-003",
+          "event_order": 3,
+          "txn_id": "SCN06_TXN_003",
+          "event_type": "SETTLED",
+          "effective_ts": 1765451420,
+          "initiated_ts": 1765451410,
+          "initiated_order": 2,
+          "src_token": "tok_mock_pytm_001",
+          "dst_token": "tok_mock_sbin_001",
+          "src_bank": "PYTM",
+          "dst_bank": "SBIN",
+          "currency": "INR",
+          "amount_paise": 7500000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 7500000,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-06 synthetic ledger fixture",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "SETTLED",
+          "exit_classification": null
+        },
+        {
+          "contract_version": "1.0",
+          "event_id": "scn06-event-004",
+          "event_order": 4,
+          "txn_id": "SCN06_TXN_004",
+          "event_type": "SETTLED",
+          "effective_ts": 1765451600,
+          "initiated_ts": 1765451590,
+          "initiated_order": 3,
+          "src_token": "tok_mock_sbin_001",
+          "dst_token": "tok_mock_pytm_001",
+          "src_bank": "SBIN",
+          "dst_bank": "PYTM",
+          "currency": "INR",
+          "amount_paise": 5000000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "IMPS",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 5000000,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-06 synthetic ledger fixture",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "SETTLED",
+          "exit_classification": null
+        },
+        {
+          "contract_version": "1.0",
+          "event_id": "scn06-event-005",
+          "event_order": 5,
+          "txn_id": "SCN06_TXN_005",
+          "event_type": "EXPLICIT_EXIT",
+          "effective_ts": 1765451900,
+          "initiated_ts": 1765451890,
+          "initiated_order": 4,
+          "src_token": "tok_mock_pytm_001",
+          "dst_token": "tok_mock_trace_boundary_001",
+          "src_bank": "PYTM",
+          "dst_bank": "TRACE_BOUNDARY",
+          "currency": "INR",
+          "amount_paise": 4000000,
+          "amount_mode": "EXACT_SYNTHETIC",
+          "channel": "SIMULATED_EXTERNAL_EXIT",
+          "token_version": null,
+          "reservation_bank": null,
+          "hold_expires_ts": null,
+          "reservation_evidence": false,
+          "sender_reserved_paise": null,
+          "destination_credited_paise": 0,
+          "synthetic_data_mode": "MOCK",
+          "history_source": "SCN-06 synthetic trace-boundary classification",
+          "history_completeness": "COMPLETE",
+          "source_ledger_status": "SETTLED",
+          "exit_classification": "SYNTHETIC_TRACE_BOUNDARY_EXIT_NOT_ACTUAL_LEDGER_EXIT"
+        }
+      ],
+      "expected_trace": {
+        "contract_version": "1.0",
+        "synthetic_data_mode": "MOCK",
+        "amount_mode": "EXACT_SYNTHETIC",
+        "history_completeness": "COMPLETE",
+        "seed_account_token": "tok_mock_pytm_001",
+        "seed_txn_id": "SCN06_SEED_001",
+        "seed_amount_paise": 20000000,
+        "hops": [
+          {
+            "hop": 1,
+            "event_id": "scn06-event-001",
+            "event_order": 1,
+            "txn_id": "SCN06_SEED_001",
+            "ts": 1765451180,
+            "event_type": "SETTLED",
+            "from_token": "tok_mock_hdfc_seed_001",
+            "from_bank": "HDFC",
+            "to_token": "tok_mock_pytm_001",
+            "to_bank": "PYTM",
+            "txn_amount_paise": 20000000,
+            "attributed_flow_paise": 20000000,
+            "channel": "IMPS",
+            "status": "SETTLED",
+            "destination_credited_paise": 20000000,
+            "history_source": "SCN-06 synthetic ledger fixture"
+          },
+          {
+            "hop": 2,
+            "event_id": "scn06-event-002",
+            "event_order": 2,
+            "txn_id": "SCN06_TXN_002",
+            "ts": 1765451300,
+            "delta_sec": 120,
+            "event_type": "HELD",
+            "from_token": "tok_mock_pytm_001",
+            "from_bank": "PYTM",
+            "to_token": "tok_mock_icic_001",
+            "to_bank": "ICIC",
+            "txn_amount_paise": 11500000,
+            "attributed_flow_paise": 11500000,
+            "channel": "IMPS",
+            "status": "HELD",
+            "reservation_bank": "PYTM",
+            "sender_reserved_paise": 11500000,
+            "destination_credited_paise": 0,
+            "history_source": "SCN-06 synthetic ledger reservation"
+          },
+          {
+            "hop": 3,
+            "event_id": "scn06-event-003",
+            "event_order": 3,
+            "txn_id": "SCN06_TXN_003",
+            "ts": 1765451420,
+            "delta_sec": 120,
+            "event_type": "SETTLED",
+            "from_token": "tok_mock_pytm_001",
+            "from_bank": "PYTM",
+            "to_token": "tok_mock_sbin_001",
+            "to_bank": "SBIN",
+            "txn_amount_paise": 7500000,
+            "attributed_flow_paise": 7500000,
+            "channel": "IMPS",
+            "status": "SETTLED",
+            "destination_credited_paise": 7500000,
+            "history_source": "SCN-06 synthetic ledger fixture"
+          },
+          {
+            "hop": 4,
+            "event_id": "scn06-event-004",
+            "event_order": 4,
+            "txn_id": "SCN06_TXN_004",
+            "ts": 1765451600,
+            "delta_sec": 180,
+            "event_type": "SETTLED",
+            "from_token": "tok_mock_sbin_001",
+            "from_bank": "SBIN",
+            "to_token": "tok_mock_pytm_001",
+            "to_bank": "PYTM",
+            "txn_amount_paise": 5000000,
+            "attributed_flow_paise": 5000000,
+            "channel": "IMPS",
+            "status": "SETTLED",
+            "destination_credited_paise": 5000000,
+            "history_source": "SCN-06 synthetic ledger fixture"
+          },
+          {
+            "hop": 5,
+            "event_id": "scn06-event-005",
+            "event_order": 5,
+            "txn_id": "SCN06_TXN_005",
+            "ts": 1765451900,
+            "delta_sec": 300,
+            "event_type": "EXPLICIT_EXIT",
+            "from_token": "tok_mock_pytm_001",
+            "from_bank": "PYTM",
+            "to_token": "tok_mock_trace_boundary_001",
+            "to_bank": "TRACE_BOUNDARY",
+            "txn_amount_paise": 4000000,
+            "attributed_flow_paise": 4000000,
+            "channel": "SIMULATED_EXTERNAL_EXIT",
+            "status": "SETTLED",
+            "destination_credited_paise": 0,
+            "exit_classification": "SYNTHETIC_TRACE_BOUNDARY_EXIT_NOT_ACTUAL_LEDGER_EXIT",
+            "history_source": "SCN-06 synthetic trace-boundary classification"
+          }
+        ],
+        "attribution_method": "FIFO",
+        "estimated_fund_locations": [
+          {
+            "account_token": "tok_mock_pytm_001",
+            "bank_id": "PYTM",
+            "location_type": "RETAINED_IN_ACCOUNT",
+            "amount_paise": 2000000
+          },
+          {
+            "account_token": "tok_mock_pytm_001",
+            "bank_id": "PYTM",
+            "location_type": "RESERVED_AT_SENDER",
+            "amount_paise": 11500000,
+            "reservation_bank": "PYTM",
+            "sender_reserved_paise": 11500000,
+            "destination_token": "tok_mock_icic_001",
+            "destination_credited_paise": 0
+          },
+          {
+            "account_token": "tok_mock_sbin_001",
+            "bank_id": "SBIN",
+            "location_type": "RETAINED_IN_ACCOUNT",
+            "amount_paise": 2500000
+          },
+          {
+            "account_token": "tok_mock_trace_boundary_001",
+            "bank_id": "TRACE_BOUNDARY",
+            "location_type": "EXITED_FROM_TRACE_BOUNDARY",
+            "amount_paise": 4000000
+          }
+        ],
+        "conservation_check": {
+          "seed_amount_paise": 20000000,
+          "retained_total_paise": 4500000,
+          "reserved_total_paise": 11500000,
+          "held_total_paise": 11500000,
+          "exited_total_paise": 4000000,
+          "unknown_total_paise": 0,
+          "held_destination_credit_paise": 0,
+          "accounted_total_paise": 20000000,
+          "discrepancy_paise": 0,
+          "double_counted": false
+        },
+        "uncertainty": {
+          "amount_mode": "EXACT_SYNTHETIC",
+          "seed_amount_range": null,
+          "notes": []
+        },
+        "limitations": [
+          "Synthetic scenario data only.",
+          "The final event marks an exit from the defined trace boundary; it does not prove funds left an actual bank ledger."
+        ]
+      }
+    }
+  ]
+}

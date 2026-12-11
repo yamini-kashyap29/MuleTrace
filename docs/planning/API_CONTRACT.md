@@ -213,6 +213,43 @@ Strict chronological order (`t_next >= t_arrival`) and exact integer-paise conse
 - **`GET /benchmarks`** -> Chronological test comparison (`Rule-Based`, `Single-Bank XGBoost`, `MuleNet FedGraphSAGE`, `MuleTrace Hybrid`) including `pr_auc`, `recall@1%fpr`, `ring_recall`, `funds_intercepted_pct`, `split_mode: "chronological"`.
 - **`GET /audit?verify_chain=true`** -> Returns hash-chained audit entries + `chain_valid: true|false`.
 
+#### Stage 7 implementation delta
+
+The previous examples in this section are planning-era shapes, not the Stage 7
+request contract. In particular, analyst identity is never accepted in a body,
+decision rationale is not stored in shared metadata, and the current prototype
+does not implement appeal submission/resolution.
+
+The trace and case router is mounted at both root and `/api`. Read routes require
+`require_auditor_or_analyst`; evaluations and decisions require
+`require_analyst`. New JSON request bodies use strict schemas with
+`extra="forbid"`.
+
+| Route | Stage 7 request and behavior |
+| --- | --- |
+| `GET /trace/{account_id}` | `{account_id}` is a tokenized account identifier (not a raw legacy ID). Requires `seed_txn_id`, `start_ts`, and `as_of_ts`; accepts optional `start_order` and `as_of_order`, plus `data_context` (`PRIMARY_SYNTHETIC`, `ISOLATED_REPLAY`, or `MOCK_FIXTURES`). Mock context also requires `scenario_id`. |
+| `GET /hub/signals` | Returns only tokenized signal metadata, supported bank IDs, scores, and approved reason codes. Missing model provenance, propagation state, or observation order is represented as unavailable. |
+| `POST /interventions/{account_id}/evaluate` | Strict body contains trace seed/window, opaque UUID `operation_id`, explicit data context, optional mock `scenario_id`, and structured legitimate-activity indicators. Risk and trace evidence are obtained server-side; no account restriction occurs during evaluation. |
+| `GET /interventions` | Paginated protected case list for the selected data context. |
+| `GET /interventions/cases/{case_id}` | Protected case metadata for the selected data context. |
+| `POST /interventions/{case_id}/decision` | Strict body: `decision` (`APPROVE`, `RELEASE`, or `OVERRIDE`), `expected_version`, UUID `operation_id`, structured `reason_code`, and `data_context`. Identity comes only from the verified Bearer credential. |
+| `POST /transactions/{txn_id}/hold` | Strict body binds `case_id`, `expected_version`, UUID `operation_id`, structured reason, bounded `ttl_sec`, context, and `synthetic_confirmation: true`. Uses `HOLD` scope; destination is not credited. |
+| `POST /transactions/{txn_id}/release` | Strict body binds the same case/transaction, version, UUID operation ID, legitimate-activity reason, context, and explicit synthetic confirmation. Uses `RELEASE_HOLD` scope. |
+
+Data directories are resolved only from server application configuration; no
+request path or database filename is accepted. `MOCK_FIXTURES` uses a separate
+server-configured mock database. Case metadata uses an additive Track C-owned
+hub migration; Track A review is required before merge. Free-text rationale
+and appeal evidence remain out of shared case records and audit events.
+
+The current ledger supports transaction-specific holds/releases but has no
+account-wide restriction/restoration operation. Until Track A supplies and
+registers the restriction adapter, account-level enforcement decisions remain
+`ENFORCEMENT_PENDING` with `ENFORCEMENT_UNAVAILABLE`; they are not reported as
+enforced. `RECOMMEND_LIEN` is recommendation-only. Appeal submission and
+resolution are deferred; the structured customer release/override pathway is
+available.
+
 ---
 
 ## 3. Six Required Synthetic Mock Scenarios (`api/mocks/`)

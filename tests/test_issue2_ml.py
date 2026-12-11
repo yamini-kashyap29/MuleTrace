@@ -62,3 +62,19 @@ def test_xgb_bank_training_and_missing_history(tmp_path):
         result["score"],
         abs=1e-6,
     )
+
+
+def test_shap_explanation_additivity_and_approved_reasons():
+    features = _toy_features()
+    y = np.array([1 if i % 13 == 0 else 0 for i in range(len(features))])
+    model = train_bank_xgb("HDFC", features, y, seed=3)
+    row = {"ft_total": 900.0, "n_fast_out_1h": 5}
+
+    explanation = model.explain_account_shap(row)
+    assert explanation["base_value"] + sum(
+        item["contribution"] for item in explanation["contributions"]
+    ) == pytest.approx(explanation["raw_margin"], abs=1e-4)
+
+    reasons = model.approved_reason_codes(explanation)
+    assert all(set(reason) == {"code", "direction"} for reason in reasons)
+    assert all(reason["code"].isupper() for reason in reasons)

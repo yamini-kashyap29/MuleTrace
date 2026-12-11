@@ -11,6 +11,22 @@ import numpy as np
 import pandas as pd
 from xgboost import XGBClassifier
 
+APPROVED_REASON_CODES = {
+    "ft_total": "HIGH_WINDOWED_FLOW_THROUGH",
+    "ft_max": "LARGE_WINDOWED_FLOW",
+    "ft_buckets": "REPEATED_FLOW_THROUGH",
+    "n_fast_out_1h": "RAPID_FORWARDING",
+    "n_fast_out_10m": "VERY_RAPID_FORWARDING",
+    "tight_passthrough_n": "CLOSE_IN_OUT_MATCH",
+    "hold_median": "SHORT_HOLDING_TIME",
+    "hold_min": "SHORT_HOLDING_TIME",
+    "cross_bank_ratio": "CROSS_BANK_ACTIVITY",
+    "account_age_days": "RECENT_ACCOUNT_ACTIVITY",
+    "age_at_first_txn_days": "RECENT_ACCOUNT_ACTIVITY",
+    "txn_per_active_day": "HIGH_TRANSACTION_VELOCITY",
+    "night_ratio": "UNUSUAL_HOUR_ACTIVITY",
+}
+
 
 @dataclass
 class BankXGBModel:
@@ -19,12 +35,21 @@ class BankXGBModel:
     feature_columns: list[str]
     threshold: float = 0.5
 
+    def _feature_frame(self, feature_row: dict | pd.Series) -> pd.DataFrame:
+        row = feature_row.to_dict() if isinstance(feature_row, pd.Series) else dict(feature_row)
+        values = {}
+        for column in self.feature_columns:
+            value = row.get(column, 0.0)
+            if value is None or pd.isna(value):
+                value = 0.0
+            value = float(value)
+            if not np.isfinite(value):
+                raise ValueError(f"Feature '{column}' must be finite")
+            values[column] = value
+        return pd.DataFrame([values], columns=self.feature_columns)
+
     def predict_account(self, feature_row: dict | pd.Series) -> dict:
-        if isinstance(feature_row, pd.Series):
-            row = feature_row.to_dict()
-        else:
-            row = dict(feature_row)
-        X = pd.DataFrame([{column: float(row.get(column, 0.0)) for column in self.feature_columns}])
+        X = self._feature_frame(feature_row)
         proba = float(self.model.predict_proba(X)[0, 1])
         return {
             "bank_id": self.bank_id,
@@ -32,6 +57,55 @@ class BankXGBModel:
             "threshold": self.threshold,
             "recommended": bool(proba >= self.threshold),
         }
+
+    def explain_account_shap(self, feature_row: dict | pd.Series) -> dict:
+        """Return local-only TreeSHAP details on the raw-margin scale."""
+        import shap
+
+        X = self._feature_frame(feature_row)
+        explainer = shap.TreeExplainer(self.model, model_output="raw")
+        values = np.asarray(explainer.shap_values(X), dtype=float).reshape(-1)
+        base = float(np.asarray(explainer.expected_value).reshape(-1)[0])
+        margin = float(self.model.predict(X, output_margin=True)[0])
+        if not np.isclose(base + values.sum(), margin, rtol=1e-4, atol=1e-4):
+            raise RuntimeError("SHAP contributions do not add up to the raw model margin")
+
+        contributions = [
+            {
+                "feature": column,
+                "value": float(X.iloc[0][column]),
+                "contribution": float(contribution),
+                "direction": "increases_risk" if contribution > 0 else "decreases_risk",
+            }
+            for column, contribution in zip(self.feature_columns, values)
+        ]
+        contributions.sort(key=lambda item: abs(item["contribution"]), reverse=True)
+        return {
+            "bank_id": self.bank_id,
+            "base_value": base,
+            "raw_margin": margin,
+            "contributions": contributions,
+        }
+
+    @staticmethod
+    def approved_reason_codes(explanation: dict, limit: int = 3) -> list[dict]:
+        """Return allowlisted reason codes without local feature values."""
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        codes = []
+        seen = set()
+        for item in explanation["contributions"]:
+            code = APPROVED_REASON_CODES.get(item["feature"])
+            if (
+                code
+                and item["contribution"] > 0
+                and code not in seen
+            ):
+                codes.append({"code": code, "direction": "increases_risk"})
+                seen.add(code)
+                if len(codes) == limit:
+                    break
+        return codes
 
     def save(self, directory: str | Path) -> tuple[Path, Path]:
         directory = Path(directory)

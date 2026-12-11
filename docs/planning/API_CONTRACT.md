@@ -24,15 +24,15 @@
 ## 2. Finalized Shared Core Contracts
 
 ### 2.1 Authenticated Transaction Contract (`POST /transactions/ingest`)
-Signed by the originating bank using its bank-specific 32-byte (64-hex-char) HMAC key (`MULETRACE_BANK_AUTH_KEYS[src_bank][auth_key_version]`). Strict schema (`extra="forbid"`) rejects client overrides of server time, DB paths, replay mode, or internal authority.
+Signed by the originating bank using its bank-specific HMAC key (`MULETRACE_BANK_AUTH_KEYS[src_bank][auth_key_version]`).
 
 **Request JSON:**
 ```json
 {
-  "txn_id": "LIVE_20261211_0001",
-  "idempotency_key": "idem_hdfc_20261211_0001",
+  "txn_id": "LIVE_20261210_0001",
+  "idempotency_key": "idem_hdfc_20261210_0001",
   "nonce": "n_9f4b2c1a88e1",
-  "ts": 1765450000,
+  "ts": 1765386000,
   "src_bank": "HDFC",
   "dst_bank": "PYTM",
   "src_account": "HDFC0009362",
@@ -45,60 +45,41 @@ Signed by the originating bank using its bank-specific 32-byte (64-hex-char) HMA
 }
 ```
 
-**Canonical MAC Representation (Implemented in `src/mulenet/privacy.py:canonicalize_message`):**
-UTF-8 JSON serialized with `sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False`, excluding `"mac"` from `payload`:
-```json
-{
-  "auth_key_version": "k1",
-  "bank_id": "HDFC",
-  "msg_type": "TXN_INGEST",
-  "payload": { "...all request fields except mac..." }
-}
-```
+**Canonical MAC Input:**
+`"{auth_key_version}|{src_bank}|TXN_INGEST|{idempotency_key}|{nonce}|{ts}|{txn_id}|{src_account}|{dst_account}|{amount_paise}|{currency}|{channel}"`
 
-**Response JSON (`200 OK`, pending review until authorized settlement or policy evaluation):**
+**Response JSON (`200 OK`):**
 ```json
 {
-  "txn_id": "LIVE_20261211_0001",
-  "status": "VALIDATED_PENDING_PROCESSING",
+  "txn_id": "LIVE_20261210_0001",
+  "idempotency_key": "idem_hdfc_20261210_0001",
   "idempotent_replay": false,
+  "status": "PENDING_REVIEW_HOLD",
   "amount_paise": 4950000,
-  "currency": "INR",
-  "src_bank": "HDFC",
-  "dst_bank": "PYTM",
-  "src_account_token": "tok_v1_8a3f91c04e7b2d1a9c04e211",
-  "dst_account_token": "tok_v1_3c91f02b8d44e119a7b8c9d0",
-  "token_version": "v1",
-  "ts": 1765450000,
-  "audit_event_id": "evt_a1b2c3d4e5f60708",
-  "assessment": {
-    "simulated": true,
+  "src": {
+    "bank_id": "HDFC",
     "account_token": "tok_v1_8a3f91c04e7b2d1a9c04e211",
-    "recommended_level": "PENDING_REVIEW",
-    "auto_settled": false,
-    "edge_count": 0,
-    "note": "Simulated policy hook: missing ML/policy never auto-settles payments."
-  }
+    "token_version": "v1",
+    "local_risk": 0.912,
+    "combined_risk": 0.942,
+    "recommended_level": "RESTRICT",
+    "enforced_level": "NONE_PENDING_AUTH"
+  },
+  "dst": {
+    "bank_id": "PYTM",
+    "account_token": "tok_v1_3c91f02b8d44e119a7b8c9d0",
+    "token_version": "v1",
+    "local_risk": 0.610,
+    "propagated_risk": 0.875,
+    "combined_risk": 0.840,
+    "recommended_level": "VERIFY",
+    "enforced_level": "VERIFY"
+  },
+  "signal_id": "sig_9f8e7d6c",
+  "audit_event_id": "evt_000101"
 }
 ```
-*Transaction States:* `HISTORICAL_SEED`, `VALIDATED_PENDING_PROCESSING`, `HELD` (funds reserved at sender bank via `reserved_paise`, `0` credited to receiver), `RELEASED` / `CANCELLED`, `SETTLED`.
-*Error Responses:* `401` (`ERR_INVALID_MAC`), `400` (`ERR_TS_SKEW` / `ERR_INVALID_AMOUNT` / `ERR_INVALID_CURRENCY`), `409` (`ERR_REPLAY_NONCE` / `ERR_IDEMPOTENCY_MISMATCH` / `ERR_DUPLICATE_TXN_ID`), `422` (schema validation).
-
----
-
-### 2.1a Server-Side Analyst Authorization, Bank Status, Audit & Controlled Replay (Implemented in Feature A5)
-
-All protected infrastructure routes derive `AnalystIdentity(analyst_id, role)` strictly from `Authorization: Bearer <analyst_id>:<64_hex_secret>` verified against `MULETRACE_ANALYST_KEYS` (client-supplied `analyst_id`/`actor_id` in request bodies are ignored).
-
-- **`GET /banks/{bank_code}/status`** (`AUDITOR`, `ANALYST`, `ADMIN`)
-  - Returns aggregate counts only (`accounts_count`, `transactions_count`, `status_counts`, `total_held_paise`, `synthetic_prototype: true`, `authenticated_as`); never reveals individual `account_id`s or balances.
-- **`GET /audit?verify_chain=true&action=&limit=100&offset=0`** (`AUDITOR`, `ANALYST`, `ADMIN`)
-  - Returns `total`, `limit`, `offset`, `chain_valid`, `checked_count`, `first_invalid_seq`, `chain_reason`, `chain_guarantee: "tamper_evident_unanchored_sha256_chain"`, `authenticated_as`, `items[]`.
-- **`POST /replay/start`** (`ANALYST`, `ADMIN`)
-  - Request: `{"mode": "step" | "run", "max_events": 5, "session_id": "default_demo"}`
-  - Executes synthetic cross-bank hops through `sign_message` + `ingest_transaction` on an isolated `data/replay_demo` directory using fresh server timestamps and nonces; never exposes MACs or secret keys; returns `session_id`, `mode`, `synthetic_demo: true`, `current_step`, `total_events`, `remaining_events`, `events_processed[]`.
-- **`POST /replay/reset`** (`ANALYST`, `ADMIN`)
-  - Request: `{"session_id": "default_demo"}` -> resets only the isolated replay directory and logs `REPLAY_RESET`.
+*Error Responses:* `401` (`ERR_INVALID_MAC`), `400` (`ERR_TS_SKEW` / `ERR_INVALID_AMOUNT`), `409` (`ERR_REPLAY_NONCE` / `ERR_IDEMPOTENCY_MISMATCH`).
 
 ---
 
@@ -196,8 +177,8 @@ Strict chronological order (`t_next >= t_arrival`) and exact integer-paise conse
 ### 2.4 Intervention, Analyst Authorization & PII-Isolated Appeal Contracts
 
 - **`POST /interventions/{account_id}/evaluate`** -> Evaluates 4-level policy (`MONITOR | VERIFY | RESTRICT | RECOMMEND_LIEN`). For `RESTRICT` / `RECOMMEND_LIEN`, sets `enforced_level = "NONE_PENDING_AUTH"` and `workflow_state = "PENDING_ANALYST_AUTH"` until analyst authorization.
-- **`POST /interventions/{case_id}/decision`** *(Planned for Member C + A5 `api/auth.py`)* -> Requires `Authorization: Bearer <analyst_id>:<secret>` (`ANALYST`/`ADMIN`); body: `{"decision": "APPROVE" | "RELEASE", "rationale": "Verified 3-bank pass-through"}` (`analyst_id` derived from credential, never body). Only `"APPROVE"` authorizes ledger enforcement.
-- **`GET /audit?verify_chain=true`** *(Implemented in Feature A5)* -> Requires `AUDITOR`, `ANALYST`, or `ADMIN` credentials; returns paginated `audit_logs` + `chain_valid` + `first_invalid_seq`.
+- **`POST /interventions/{case_id}/decision`** -> Request: `{"decision": "APPROVE" | "RELEASE", "analyst_id": "analyst_01", "rationale": "Verified 3-bank pass-through"}`. Only `"APPROVE"` transitions `accounts.restriction_status` to `RESTRICTED` or `LIEN_ACTIVE`.
+- **`POST /transactions/{txn_id}/hold`** & **`POST /transactions/{txn_id}/release`** -> Requires `actor_id` and `reason`; logs to hash-chained `audit_logs`.
 - **`POST /appeals`** -> Request:
   ```json
   {

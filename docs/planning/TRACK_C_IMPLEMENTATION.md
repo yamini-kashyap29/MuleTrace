@@ -66,9 +66,17 @@ Shared APIs use account tokens. Shared responses do not include raw account IDs,
 
 MOCK responses are deterministic fixtures. LIVE_SYNTHETIC uses the real authenticated ingestion and ledger paths in isolated generation directories. SCN-04 and SCN-05 scores are fixture-backed, not trained inference. SCN-06 has no risk score. Scenario-relative offsets are display-only; authenticated, ledger, risk-observation, and audit timestamps use the server clock.
 
+The latest upstream `develop` integration adds `api/ml_service.py` for
+bank-local XGBoost inference and `src/mulenet/hybrid.py` for batch
+bank-percentile fusion. The local service does not provide complete graph and
+propagated inputs for a trusted per-account hybrid score; Track C therefore
+does not manufacture a combined score or wire an unverified combined provider.
+SCN-04/05 retain deterministic fixture provenance. Model-specific inference
+requires separately generated model files in `artifacts/xgb`.
+
 ## Known limitations
 
-- No complete live Track B account-token scoring service is available.
+- No complete live Track B account-token hybrid scoring provider is registered with the Track C policy route.
 - No Track A account-wide restriction/restoration adapter is available.
 - A lien is a synthetic recommendation only.
 - Free-text appeal storage is deferred; the structured release/override path remains available.
@@ -83,7 +91,17 @@ python -m pytest -q
 cd dashboard
 npm ci
 npm run build
-uvicorn api.main:app --host 127.0.0.1 --port 8000
-cd dashboard
+```
+
+Start the API and dashboard in separate terminals. The API requires existing
+pipeline artifacts; run `python scripts\run_pipeline.py` if `/health` reports
+`ready: false`.
+
+```powershell
+# Terminal 1, repository root
+python -m uvicorn api.main:app --reload --host 127.0.0.1 --port 8000
+
+# Terminal 2, repository root
+Set-Location dashboard
 npm run dev -- --host 127.0.0.1 --port 5173
 ```

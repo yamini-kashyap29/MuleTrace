@@ -130,5 +130,10 @@ The browser smoke test confirmed:
 
 - Track A: account-wide restriction/restoration adapter.
 - Track A: external/anchored audit continuity beyond the current verified chain.
-- Track B: complete live account-token risk provider/model artifacts and trusted combined scoring.
+- Track B: complete live account-token hybrid risk provider is not registered with Track C. Upstream now supplies local XGBoost inference and a batch fusion helper, but the complete trusted per-account hybrid input set is not available. Per-bank model files are generated separately and are not committed.
 - Deployment: HTTPS/TLS termination for credentialed use outside loopback.
+
+The initial UI 500 was reproduced with no process listening on `127.0.0.1:8000`.
+This was a Vite proxy failure, not a missing or invalid artifact issue: with
+the API started, `/health` returned 200 with `ready: true`, and `/overview`
+returned 200 from the existing artifacts.

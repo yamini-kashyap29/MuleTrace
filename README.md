@@ -168,6 +168,12 @@ make api      # FastAPI on :8000
 make dash     # Vite dev server on :5173
 ```
 
+If the dashboard shows `Error: 500`, check that the API is running at
+`http://127.0.0.1:8000/health`. When the API is stopped, Vite cannot proxy
+`/api/overview` and returns a proxy error. Start `make api` in one terminal
+and `make dash` in another. If `/health` responds with `"ready": false`, run
+`make run` first to regenerate the required pipeline artifacts.
+
 Or skip the servers entirely -- `make report` writes `artifacts/mulenet_report.html`,
 one self-contained file with the alert queue, the ring networks and every case note
 embedded in it. No server, no build step, works offline. That is the easiest thing to

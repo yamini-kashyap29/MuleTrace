@@ -10,13 +10,14 @@ This PR must not target `main`.
 
 ## Summary
 
-Adds Track C fund tracing, risk evidence propagation, intervention policy/cases, authenticated trace APIs, replay scenarios, and React dashboard extensions. It preserves existing Track A ledger authority and Track B model ownership.
+Adds Track C fund tracing, risk evidence propagation, intervention policy/cases, authenticated trace APIs, replay scenarios, and React dashboard extensions. The branch also merges the latest upstream `develop` Track B model API/hybrid integration. It preserves existing Track A ledger authority and Track B model ownership.
 
 ## Files and areas changed
 
 - Core tracing and policy: `src/mulenet/tracer.py`, `propagate.py`, `intervention.py`, `trace_contracts.py`
 - Trace APIs: `api/trace_history.py`, `api/trace_adapters.py`, `api/trace_cases.py`, `api/routers_trace.py`
 - Scenario replay: `api/scenario_replay.py`, replay/infra integration, scenario initialization
+- Upstream Track B integration: `api/ml_service.py`, `src/mulenet/hybrid.py`, `scripts/benchmark_ml.py`
 - Dashboard: Live Trace, Audit, App/API integration, intervention controls and CSS
 - Tests: all `tests/test_issue3_*` files and scenario fixtures
 - Documentation: Track C implementation, verification, demo, and contract documentation
@@ -60,7 +61,7 @@ See [TRACK_C_DEMO.md](./TRACK_C_DEMO.md).
 
 ## Integration blockers
 
-- No complete live Track B account-token scoring service is available.
+- No complete live Track B account-token hybrid score is registered with Track C policy evaluation; local inference and batch fusion are available, but complete trusted hybrid evidence is not.
 - SCN-04/05 are fixture-backed rather than trained model inference.
 - No Track A account-wide restriction/restoration adapter is available.
 - Account-wide enforcement remains unavailable rather than inferred.

@@ -105,6 +105,65 @@ def split(index, y, cfg):
     return tr, va, te
 
 
+def chronological_split(index, timestamps, y, cfg, ring_ids=None):
+    """Chronological train/validation/test positional split.
+
+    When ring ids are supplied, every member of a ring is kept in the same split.
+    Unlabelled accounts are ignored only when assigning ring groups; y is retained
+    solely for offline training/evaluation and is never used during prediction.
+    """
+    index = pd.Index(index)
+    timestamps = np.asarray(timestamps, dtype=np.int64)
+    y = np.asarray(y, dtype=int)
+    if len(index) != len(timestamps) or len(index) != len(y):
+        raise ValueError("index, timestamps, and y must have the same length")
+
+    p = cfg.preprocess
+    train_end = 1.0 - float(p.test_size) - float(p.val_size)
+    train_end = float(np.clip(train_end, 0.1, 0.8))
+    val_end = 1.0 - float(p.test_size)
+
+    ordered = np.argsort(timestamps, kind="stable")
+    rings = np.asarray(ring_ids) if ring_ids is not None else np.full(len(index), -1)
+    if len(rings) != len(index):
+        raise ValueError("ring_ids must have the same length as index")
+
+    blocks = []
+    assigned = set()
+    for rid in pd.unique(rings[rings >= 0]):
+        group = np.flatnonzero(rings == rid)
+        blocks.append((float(np.median(timestamps[group])), set(group.tolist())))
+        assigned.update(group.tolist())
+    for position in ordered:
+        position = int(position)
+        if position not in assigned:
+            blocks.append((float(timestamps[position]), {position}))
+
+    blocks.sort(key=lambda item: (item[0], min(item[1])))
+    train_target = int(len(index) * train_end)
+    val_target = int(len(index) * val_end)
+    tr_ids, va_ids, te_ids = set(), set(), set()
+    account_count = 0
+    for _, group in blocks:
+        if account_count < train_target:
+            destination = tr_ids
+        elif account_count < val_target:
+            destination = va_ids
+        else:
+            destination = te_ids
+        destination.update(group)
+        account_count += len(group)
+
+    tr = np.array(sorted(tr_ids), dtype=np.int64)
+    va = np.array(sorted(va_ids), dtype=np.int64)
+    te = np.array(sorted(te_ids), dtype=np.int64)
+    if tr.size == 0 or va.size == 0 or te.size == 0:
+        raise ValueError("chronological split produced an empty partition")
+    if np.intersect1d(tr, va).size or np.intersect1d(tr, te).size or np.intersect1d(va, te).size:
+        raise RuntimeError("chronological split partitions overlap")
+    return tr, va, te
+
+
 def resample(X, y, cfg):
     """
     Standalone resampler, kept for notebook use.

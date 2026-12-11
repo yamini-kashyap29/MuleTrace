@@ -5,6 +5,8 @@ pyarrow>=14.0
 scipy>=1.11
 scikit-learn>=1.4
 imbalanced-learn>=0.12
+xgboost>=3.2.0,<4.0
+shap>=0.51.0,<0.52.0
 networkx>=3.2
 PyYAML>=6.0
 

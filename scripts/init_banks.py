@@ -47,6 +47,21 @@ SYNTHETIC_OPENING_BALANCE_PAISE: dict[str, int] = {
 }
 DEFAULT_SYNTHETIC_BALANCE_PAISE = 5_000_000
 
+SCENARIO_OPENING_BALANCE_FIXTURES: dict[str, tuple[tuple[str, str, int], ...]] = {
+    "SCN-04": (
+        ("HDFC", "HDFC_SCN04_ORIGIN", 3_000_000),
+        ("SBIN", "SBIN_SCN04_TARGET", 0),
+    ),
+    "SCN-05": (
+        ("HDFC", "HDFC_SCN05_ORIGIN", 15_000_000),
+        ("PYTM", "PYTM_SCN05_TARGET", 15_000_000),
+    ),
+    "SCN-06": (
+        ("HDFC", "HDFC_SCN06_ORIGIN", 20_000_000),
+        ("PYTM", "PYTM_SCN06_EXIT_PROXY", 0),
+    ),
+}
+
 
 def inr_to_paise(amount_inr: float | int | str | Decimal) -> int:
     """Convert an INR value into exact integer paise at the import boundary."""
@@ -141,6 +156,7 @@ def initialize_banking_databases(
     use_fixture_only: bool = False,
     tx_limit: int | None = 2000,
     token_version: str = "v1",
+    scenario_id: str | None = None,
 ) -> dict:
     """
     Create schemas and idempotently seed bank DBs and hub DB.
@@ -148,6 +164,10 @@ def initialize_banking_databases(
     Existing records are preserved via ``INSERT OR IGNORE``; nothing is
     overwritten or deleted.
     """
+    if scenario_id is not None:
+        if not use_fixture_only or scenario_id not in SCENARIO_OPENING_BALANCE_FIXTURES:
+            raise ValueError("Scenario opening balances require an approved fixture-only scenario.")
+
     paths: DatabasePaths = init_all_databases(data_dir)
     acc_df, tx_df, source_mode = _load_source_data(
         accounts_path=accounts_path,
@@ -172,6 +192,22 @@ def initialize_banking_databases(
         account_rows_by_bank[bank_id].append(
             (acct_id, bank_id, bal, 0, "ACTIVE", tok, token_version, 1)
         )
+
+    scenario_account_rows: dict[str, list[tuple]] = {b: [] for b in BANK_ORDER}
+    if scenario_id is not None:
+        for bank_id, account_id, balance_paise in SCENARIO_OPENING_BALANCE_FIXTURES[scenario_id]:
+            scenario_account_rows[bank_id].append(
+                (
+                    account_id,
+                    bank_id,
+                    balance_paise,
+                    0,
+                    "ACTIVE",
+                    tokenize_account(bank_id, account_id, version=token_version),
+                    token_version,
+                    1,
+                )
+            )
 
     bank_tx_rows: dict[str, list[tuple]] = {b: [] for b in BANK_ORDER}
     hub_edge_rows: list[tuple] = []
@@ -246,6 +282,30 @@ def initialize_banking_databases(
                 """,
                 account_rows_by_bank[bank],
             )
+            if scenario_account_rows[bank]:
+                conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO accounts (
+                        account_id, bank_id, balance_paise, reserved_paise,
+                        restriction_status, account_token, token_version, is_synthetic_balance
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    scenario_account_rows[bank],
+                )
+                for account in scenario_account_rows[bank]:
+                    existing = conn.execute(
+                        """
+                        SELECT bank_id, account_token, token_version, is_synthetic_balance
+                        FROM accounts WHERE account_id = ?
+                        """,
+                        (account[0],),
+                    ).fetchone()
+                    expected = (account[1], account[5], account[6], account[7])
+                    actual = tuple(existing) if existing is not None else None
+                    if actual != expected:
+                        raise ValueError(
+                            f"Scenario opening-balance fixture conflicts for {scenario_id}."
+                        )
             after_acc = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
 
             before_tx = conn.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
@@ -299,6 +359,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Initialize MuleTrace SQLite databases.")
     parser.add_argument("--data-dir", type=str, default=None, help="Override data directory.")
     parser.add_argument("--fixture-only", action="store_true", help="Seed small deterministic fixture only.")
+    parser.add_argument(
+        "--scenario",
+        choices=sorted(SCENARIO_OPENING_BALANCE_FIXTURES),
+        default=None,
+        help="Seed one approved isolated synthetic scenario opening-balance fixture.",
+    )
     parser.add_argument("--tx-limit", type=int, default=2000, help="Max historical seed transactions to import.")
     args = parser.parse_args()
 
@@ -306,6 +372,7 @@ def main() -> None:
         data_dir=args.data_dir,
         use_fixture_only=args.fixture_only,
         tx_limit=args.tx_limit,
+        scenario_id=args.scenario,
     )
     print(res)
 

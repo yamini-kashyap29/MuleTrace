@@ -1,0 +1,159 @@
+{
+  "contract_version": "1.0",
+  "event_template": {
+    "contract_version": "1.0",
+    "event_id": "edge-template",
+    "event_order": 1,
+    "txn_id": "EDGE_TXN",
+    "event_type": "SETTLED",
+    "effective_ts": 1765452000,
+    "initiated_ts": 1765451990,
+    "initiated_order": 0,
+    "src_token": "tok_mock_hdfc_edge_001",
+    "dst_token": "tok_mock_pytm_edge_001",
+    "src_bank": "HDFC",
+    "dst_bank": "PYTM",
+    "currency": "INR",
+    "amount_paise": 1000,
+    "amount_mode": "EXACT_SYNTHETIC",
+    "channel": "UPI",
+    "token_version": null,
+    "reservation_bank": null,
+    "hold_expires_ts": null,
+    "reservation_evidence": false,
+    "sender_reserved_paise": null,
+    "destination_credited_paise": 1000,
+    "synthetic_data_mode": "MOCK",
+    "history_source": "issue3 edge-case fixture",
+    "history_completeness": "COMPLETE",
+    "source_ledger_status": "SETTLED",
+    "exit_classification": null
+  },
+  "cases": [
+    {
+      "case_id": "duplicate_event_ids",
+      "events": [
+        {"event_id": "dup-001", "event_order": 1},
+        {"event_id": "dup-001", "event_order": 1}
+      ],
+      "expected_error": "DuplicateEventIDError"
+    },
+    {
+      "case_id": "conflicting_event_ids",
+      "events": [
+        {"event_id": "conflict-001", "event_order": 1, "amount_paise": 1000},
+        {"event_id": "conflict-001", "event_order": 2, "amount_paise": 2000, "destination_credited_paise": 2000}
+      ],
+      "expected_error": "ConflictingEventIDError"
+    },
+    {
+      "case_id": "same_timestamp_ordering",
+      "events": [
+        {"event_id": "same-time-002", "event_order": 2, "effective_ts": 1765452000},
+        {"event_id": "same-time-001", "event_order": 1, "effective_ts": 1765452000}
+      ],
+      "expected_order": ["same-time-001", "same-time-002"]
+    },
+    {
+      "case_id": "split_and_merge",
+      "events": [
+        {"event_id": "split-001", "event_order": 1, "txn_id": "SPLIT_001", "effective_ts": 1765452010, "amount_paise": 6000, "destination_credited_paise": 6000},
+        {"event_id": "split-002", "event_order": 2, "txn_id": "SPLIT_002", "effective_ts": 1765452020, "src_token": "tok_mock_pytm_edge_001", "dst_token": "tok_mock_icic_edge_001", "src_bank": "PYTM", "dst_bank": "ICIC", "amount_paise": 3500, "destination_credited_paise": 3500},
+        {"event_id": "split-003", "event_order": 3, "txn_id": "SPLIT_003", "effective_ts": 1765452021, "src_token": "tok_mock_pytm_edge_001", "dst_token": "tok_mock_sbin_edge_001", "src_bank": "PYTM", "dst_bank": "SBIN", "amount_paise": 2500, "destination_credited_paise": 2500},
+        {"event_id": "merge-001", "event_order": 4, "txn_id": "MERGE_001", "effective_ts": 1765452030, "src_token": "tok_mock_sbin_edge_001", "dst_token": "tok_mock_icic_edge_001", "src_bank": "SBIN", "dst_bank": "ICIC", "amount_paise": 1000, "destination_credited_paise": 1000}
+      ],
+      "expected": "Multiple outgoing legs and a later merge remain separate transaction events."
+    },
+    {
+      "case_id": "cycle",
+      "events": [
+        {"event_id": "cycle-001", "event_order": 1, "txn_id": "CYCLE_001", "src_token": "tok_mock_hdfc_edge_001", "dst_token": "tok_mock_pytm_edge_001", "effective_ts": 1765452040},
+        {"event_id": "cycle-002", "event_order": 2, "txn_id": "CYCLE_002", "src_token": "tok_mock_pytm_edge_001", "dst_token": "tok_mock_hdfc_edge_001", "effective_ts": 1765452050}
+      ],
+      "expected": "A cycle is represented once per unique lifecycle event; it must not amplify attributed principal."
+    },
+    {
+      "case_id": "held_transfer",
+      "events": [
+        {"event_id": "held-001", "event_order": 1, "txn_id": "HELD_001", "event_type": "HELD", "effective_ts": 1765452060, "amount_paise": 2500, "source_ledger_status": "HELD", "reservation_bank": "HDFC", "reservation_evidence": true, "sender_reserved_paise": 2500, "destination_credited_paise": 0}
+      ],
+      "expected": {"reservation_bank": "HDFC", "sender_reserved_paise": 2500, "destination_credited_paise": 0}
+    },
+    {
+      "case_id": "hold_release",
+      "events": [
+        {"event_id": "release-001", "event_order": 1, "txn_id": "RELEASE_001", "event_type": "RELEASED", "effective_ts": 1765452070, "amount_paise": 2500, "source_ledger_status": "RELEASED", "reservation_bank": "HDFC", "reservation_evidence": true, "sender_reserved_paise": 0, "destination_credited_paise": 0}
+      ],
+      "expected": "Released funds return to sender availability and do not credit the destination."
+    },
+    {
+      "case_id": "settlement_after_hold",
+      "events": [
+        {"event_id": "after-hold-001", "event_order": 1, "txn_id": "AFTER_HOLD_001", "event_type": "SETTLED_AFTER_HOLD", "effective_ts": 1765452080, "amount_paise": 2500, "source_ledger_status": "SETTLED", "reservation_bank": "HDFC", "reservation_evidence": true, "sender_reserved_paise": 0, "destination_credited_paise": 2500}
+      ],
+      "expected": "The reserved amount is cleared at sender and credited only on the confirmed settlement event."
+    },
+    {
+      "case_id": "missing_history",
+      "history_completeness": "PARTIAL",
+      "missing_intervals": [{"start_ts": 1765451900, "end_ts": 1765451999}],
+      "events": [
+        {"event_id": "partial-001", "event_order": 1, "history_completeness": "PARTIAL"}
+      ],
+      "expected": {"unknown_total_paise": null, "must_not_claim_complete_history": true}
+    },
+    {
+      "case_id": "outgoing_before_arrival",
+      "events": [
+        {"event_id": "causal-out-001", "event_order": 1, "txn_id": "CAUSAL_OUT_001", "effective_ts": 1765452090, "src_token": "tok_mock_pytm_edge_001", "dst_token": "tok_mock_sbin_edge_001"},
+        {"event_id": "causal-in-001", "event_order": 2, "txn_id": "CAUSAL_IN_001", "effective_ts": 1765452100, "src_token": "tok_mock_hdfc_edge_001", "dst_token": "tok_mock_pytm_edge_001"}
+      ],
+      "expected": {"outgoing_attributed_before_arrival_paise": 0}
+    },
+    {
+      "case_id": "future_events",
+      "request": {
+        "contract_version": "1.0",
+        "seed_txn_id": "FUTURE_SEED",
+        "start_ts": 1765452110,
+        "start_order": 1,
+        "as_of_ts": 1765452120,
+        "as_of_order": 2,
+        "synthetic_data_mode": "MOCK",
+        "amount_mode": "EXACT_SYNTHETIC",
+        "history_completeness": "COMPLETE",
+        "scenario_id": "EDGE-FUTURE",
+        "data_context": "tests/fixtures/issue3/edge_cases.json#future_events"
+      },
+      "events": [
+        {"event_id": "future-included-001", "event_order": 1, "txn_id": "FUTURE_SEED", "effective_ts": 1765452110},
+        {"event_id": "future-included-002", "event_order": 2, "txn_id": "FUTURE_NEXT", "effective_ts": 1765452120},
+        {"event_id": "future-excluded-003", "event_order": 3, "txn_id": "FUTURE_LATER", "effective_ts": 1765452121}
+      ],
+      "expected_included_event_ids": ["future-included-001", "future-included-002"]
+    },
+    {
+      "case_id": "unrelated_funds",
+      "events": [
+        {"event_id": "unrelated-001", "event_order": 1, "txn_id": "UNRELATED_001", "src_token": "tok_mock_unrelated_001", "dst_token": "tok_mock_unrelated_002"}
+      ],
+      "expected": "An unrelated synthetic transfer is not part of the seed's attributed principal."
+    },
+    {
+      "case_id": "banded_data",
+      "amount_mode": "BANDED_ESTIMATE",
+      "history_completeness": "PARTIAL",
+      "events": [
+        {"event_id": "banded-001", "event_order": 1, "txn_id": "BANDED_001", "amount_mode": "BANDED_ESTIMATE", "amount_paise": null, "amount_band_paise": "1M-5M", "amount_lower_bound_paise": 1000000, "amount_upper_bound_paise": 5000000, "destination_credited_paise": null, "history_completeness": "PARTIAL"}
+      ],
+      "expected": {"amount_paise": null, "lower_bound_paise": 1000000, "upper_bound_paise": 5000000}
+    },
+    {
+      "case_id": "intra_bank_transfer",
+      "events": [
+        {"event_id": "intra-001", "event_order": 1, "txn_id": "INTRA_001", "src_token": "tok_mock_hdfc_edge_001", "dst_token": "tok_mock_hdfc_edge_002", "src_bank": "HDFC", "dst_bank": "HDFC", "amount_paise": 700, "destination_credited_paise": 700}
+      ],
+      "expected": {"src_bank": "HDFC", "dst_bank": "HDFC", "amount_paise": 700}
+    }
+  ]
+}

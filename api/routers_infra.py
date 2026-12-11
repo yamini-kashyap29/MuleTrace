@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from api.auth import (
     AnalystIdentity,
@@ -32,9 +32,18 @@ from api.auth import (
 )
 from api.bank_service import TransactionRejectedError, ingest_transaction
 from api.db import get_bank_connection, get_hub_connection, init_all_databases, resolve_db_paths
-from api.ledger import get_tokenized_edges
+from api.ledger import LedgerError, get_tokenized_edges
 from api.ml_service import ModelRiskAdapter, assess_account
 from api.replay import reset_replay, resolve_replay_dir, run_replay
+from api.scenario_replay import (
+    ScenarioReplayError,
+    ensure_scenario_context,
+    get_scenario_status,
+    reset_scenario_replay,
+    run_scenario_replay,
+    scenario_data_dir,
+    validate_scenario_id,
+)
 from mulenet.audit import query_audit_logs, verify_audit_chain
 from mulenet.privacy import SUPPORTED_BANKS, PrivacyConfigError
 
@@ -129,6 +138,27 @@ class ReplayResetRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     session_id: str = Field(default="default_demo", min_length=1, max_length=64)
+
+
+class ScenarioReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    operation_id: StrictStr = Field(
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    )
+    expected_generation: StrictInt = Field(ge=0)
+    expected_step: StrictInt = Field(ge=0)
+    mode: Literal["step", "run"] = "step"
+    max_events: StrictInt = Field(default=1, ge=1, le=5)
+
+
+class ScenarioResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    operation_id: StrictStr = Field(
+        pattern=r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    )
+    expected_generation: StrictInt = Field(ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -382,12 +412,46 @@ def get_audit_logs(
     request: Request,
     verify_chain: bool = True,
     action: str | None = None,
+    data_context: Literal["PRIMARY_SYNTHETIC", "ISOLATED_REPLAY", "SCENARIO_REPLAY"] = "PRIMARY_SYNTHETIC",
+    scenario_id: str | None = Query(default=None, min_length=1, max_length=32),
     limit: int = Query(100, ge=1, le=500),
     offset: int = Query(0, ge=0),
     identity: AnalystIdentity = Depends(require_auditor_or_analyst),
 ) -> dict[str, Any]:
     """Return authorized, paginated, tamper-evident hash-chained audit logs."""
-    data_dir = _data_dir(request)
+    if data_context == "SCENARIO_REPLAY":
+        if scenario_id is None:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "ERR_SCENARIO_REQUIRED", "detail": "SCENARIO_REPLAY requires scenario_id."},
+            )
+        try:
+            validate_scenario_id(scenario_id)
+        except ScenarioReplayError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": exc.code, "detail": str(exc)},
+            ) from exc
+        data_dir = scenario_data_dir(scenario_id, _replay_dir(request))
+        ensure_scenario_context(data_dir, scenario_id)
+    elif scenario_id is not None:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "ERR_SCENARIO_CONTEXT_MISMATCH",
+                "detail": "scenario_id is accepted only with SCENARIO_REPLAY.",
+            },
+        )
+    elif data_context == "ISOLATED_REPLAY":
+        replay_dir = _replay_dir(request)
+        if replay_dir is None:
+            raise HTTPException(
+                status_code=409,
+                detail={"error": "ERR_DATA_CONTEXT_UNAVAILABLE", "detail": "No replay context is configured."},
+            )
+        data_dir = replay_dir
+    else:
+        data_dir = _data_dir(request)
     paths = resolve_db_paths(data_dir)
     if not paths.hub_db.exists():
         init_all_databases(data_dir)
@@ -414,6 +478,8 @@ def get_audit_logs(
         "first_invalid_seq": verification["first_invalid_seq"],
         "chain_reason": verification["reason"],
         "chain_guarantee": "tamper_evident_unanchored_sha256_chain",
+        "data_context": data_context,
+        "scenario_id": scenario_id,
         "authenticated_as": {
             "analyst_id": identity.analyst_id,
             "role": identity.role,
@@ -458,6 +524,7 @@ def post_replay_reset(
             identity,
             session_id=body.session_id,
             replay_dir=_replay_dir(request),
+            primary_data_dir=_data_dir(request),
         )
     except PrivacyConfigError as exc:
         raise HTTPException(
@@ -466,3 +533,80 @@ def post_replay_reset(
         ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"error": "ERR_INVALID_REPLAY", "detail": str(exc)}) from exc
+
+
+@infra_router.get("/replay/scenarios/{scenario_id}")
+def get_scenario_replay_status(
+    scenario_id: str,
+    request: Request,
+    identity: AnalystIdentity = Depends(require_auditor_or_analyst),
+) -> dict[str, Any]:
+    del identity
+    try:
+        return get_scenario_status(
+            scenario_id=scenario_id,
+            replay_dir=_replay_dir(request),
+        )
+    except ScenarioReplayError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "detail": str(exc)},
+        ) from exc
+
+
+@infra_router.post("/replay/scenarios/{scenario_id}/start")
+def post_scenario_replay_start(
+    scenario_id: str,
+    body: ScenarioReplayRequest,
+    request: Request,
+    identity: AnalystIdentity = Depends(require_analyst),
+) -> dict[str, Any]:
+    try:
+        return run_scenario_replay(
+            identity,
+            scenario_id=scenario_id,
+            operation_id=body.operation_id,
+            expected_generation=body.expected_generation,
+            expected_step=body.expected_step,
+            mode=body.mode,
+            max_events=body.max_events,
+            replay_dir=_replay_dir(request),
+        )
+    except ScenarioReplayError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "detail": str(exc)},
+        ) from exc
+    except PrivacyConfigError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "ERR_PRIVACY_UNCONFIGURED", "detail": str(exc)},
+        ) from exc
+    except LedgerError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "detail": exc.detail},
+        ) from exc
+
+
+@infra_router.post("/replay/scenarios/{scenario_id}/reset")
+def post_scenario_replay_reset(
+    scenario_id: str,
+    body: ScenarioResetRequest,
+    request: Request,
+    identity: AnalystIdentity = Depends(require_analyst),
+) -> dict[str, Any]:
+    try:
+        return reset_scenario_replay(
+            identity,
+            scenario_id=scenario_id,
+            operation_id=body.operation_id,
+            expected_generation=body.expected_generation,
+            replay_dir=_replay_dir(request),
+            primary_data_dir=_data_dir(request),
+        )
+    except ScenarioReplayError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"error": exc.code, "detail": str(exc)},
+        ) from exc
